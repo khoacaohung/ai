@@ -6,6 +6,7 @@ from flask import Flask, request, jsonify
 from flask_cors import CORS
 import os
 import sqlite3
+import logging
 from datetime import datetime, timedelta
 from apscheduler.schedulers.background import BackgroundScheduler
 from apscheduler.triggers.cron import CronTrigger
@@ -45,13 +46,79 @@ def get_vectorstore_connection():
     db_path = os.path.join(BASE_DIR, "user_data", "shared_vector_db", "chroma.sqlite3")
     return sqlite3.connect(db_path)
 
+def send_assignment_notification(task_id, task_title, task_description, assigned_emails, assigned_by_email):
+    """
+    Gửi notification cho users được giao task VÀ tạo yêu cầu xác nhận
+    
+    Args:
+        task_id: ID của task
+        task_title: Tiêu đề task
+        task_description: Mô tả task
+        assigned_emails: List email của users được giao (comma-separated string hoặc list)
+        assigned_by_email: Email người giao task
+    """
+    if not assigned_emails:
+        return
+    
+    try:
+        # Parse assigned_emails
+        if isinstance(assigned_emails, str):
+            emails = [e.strip() for e in assigned_emails.split(',') if e.strip()]
+        else:
+            emails = assigned_emails
+        
+        if not emails:
+            return
+        
+        conn = sqlite3.connect(os.path.join(BASE_DIR, "user_data", "users.sqlite"))
+        cursor = conn.cursor()
+        
+        # Tạo bảng notification_queue nếu chưa có
+        cursor.execute("""
+            CREATE TABLE IF NOT EXISTS notification_queue (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                user_email TEXT NOT NULL,
+                task_id INTEGER NOT NULL,
+                task_title TEXT NOT NULL,
+                task_description TEXT,
+                notification_type TEXT NOT NULL,
+                created_at DATETIME DEFAULT CURRENT_TIMESTAMP,
+                sent INTEGER DEFAULT 0
+            )
+        """)
+        
+        # Insert notification cho từng user được giao
+        import task_manager as tm
+        for email in emails:
+            if email != assigned_by_email:  # Không gửi cho chính người giao
+                # Queue notification
+                cursor.execute("""
+                    INSERT INTO notification_queue (user_email, task_id, task_title, task_description, notification_type)
+                    VALUES (?, ?, ?, ?, 'ASSIGNED')
+                """, (email, task_id, task_title, task_description or '', ))
+                print(f"📬 [Notification] Đã queue notification ASSIGNED cho {email} (task #{task_id})")
+                
+                # Create acknowledgment request
+                tm.create_acknowledgment_request(task_id, email)
+                print(f"✅ [Acknowledgment] Đã tạo yêu cầu xác nhận cho {email} (task #{task_id})")
+        
+        conn.commit()
+        conn.close()
+        
+    except Exception as e:
+        print(f"⚠️ [Notification] Lỗi khi gửi assignment notification: {e}")
+        import traceback
+        traceback.print_exc()
+
 def parse_rrule_to_trigger(rrule_str, start_time):
     """
     Parse RRULE string thành APScheduler trigger
     Format: TYPE:REPEAT;FREQ=WEEKLY;INTERVAL=2;BYDAY=MO,FR;COUNT=10
+    
+    Returns: (trigger, recur_type, count)
     """
     if not rrule_str:
-        return None, None
+        return None, None, None
     
     parts = rrule_str.split(';')
     rule_dict = {}
@@ -67,13 +134,37 @@ def parse_rrule_to_trigger(rrule_str, start_time):
     recur_type = rule_dict.get('TYPE', 'REPEAT')  # REPEAT or REMIND
     freq = rule_dict.get('FREQ', '').upper()
     interval = int(rule_dict.get('INTERVAL', 1))
+    count = int(rule_dict.get('COUNT', 0)) if 'COUNT' in rule_dict else None  # Lấy COUNT
+    
+    # Tránh chạy ngay lập tức nếu start_time quá gần hiện tại
+    from datetime import timedelta
+    now = datetime.now(VN_TZ)
+    if start_time < now + timedelta(seconds=30):
+        print(f"⚠️ [Scheduler] start_time {start_time} đã qua hoặc quá gần, điều chỉnh thành now + interval")
+        
+        if freq == 'MINUTELY':
+            start_time = now + timedelta(minutes=interval)
+        elif freq == 'HOURLY':
+            start_time = now + timedelta(hours=interval)
+        elif freq == 'DAILY':
+            start_time = now + timedelta(days=interval)
+        elif freq == 'WEEKLY':
+            start_time = now + timedelta(days=7*interval)
+        elif freq == 'MONTHLY':
+            start_time = now + timedelta(days=30*interval)
+        elif freq == 'YEARLY':
+            start_time = now + timedelta(days=365*interval)
+        else:
+            start_time = now + timedelta(minutes=1)  # Default: 1 phút sau
+        
+        print(f"   → New start_time: {start_time}")
     
     if freq == 'MINUTELY':
-        trigger = IntervalTrigger(minutes=interval, start_date=start_time, timezone=VN_TZ)
+        trigger = IntervalTrigger(minutes=interval, start_date=start_time, timezone=VN_TZ, end_date=None)
     elif freq == 'HOURLY':
-        trigger = IntervalTrigger(hours=interval, start_date=start_time, timezone=VN_TZ)
+        trigger = IntervalTrigger(hours=interval, start_date=start_time, timezone=VN_TZ, end_date=None)
     elif freq == 'DAILY':
-        trigger = IntervalTrigger(days=interval, start_date=start_time, timezone=VN_TZ)
+        trigger = IntervalTrigger(days=interval, start_date=start_time, timezone=VN_TZ, end_date=None)
     elif freq == 'WEEKLY':
         # Parse BYDAY (MO,TU,WE,TH,FR,SA,SU)
         byday_str = rule_dict.get('BYDAY', '')
@@ -94,18 +185,25 @@ def parse_rrule_to_trigger(rrule_str, start_time):
             timezone=VN_TZ
         )
     elif freq == 'MONTHLY':
-        trigger = IntervalTrigger(weeks=4*interval, start_date=start_time, timezone=VN_TZ)
+        trigger = IntervalTrigger(weeks=4*interval, start_date=start_time, timezone=VN_TZ, end_date=None)
     elif freq == 'YEARLY':
-        trigger = IntervalTrigger(days=365*interval, start_date=start_time, timezone=VN_TZ)
+        trigger = IntervalTrigger(days=365*interval, start_date=start_time, timezone=VN_TZ, end_date=None)
     else:
         # Once (no recurrence)
         trigger = DateTrigger(run_date=start_time, timezone=VN_TZ)
+        count = 1  # Chỉ 1 lần
     
-    return trigger, recur_type
+    return trigger, recur_type, count
 
-def task_reminder_job(task_id, recur_type):
-    """Job callback khi đến hạn task"""
-    print(f"⏰ [Scheduler] Task #{task_id} triggered (type: {recur_type})")
+def task_reminder_job(task_id, recur_type, count_limit=None):
+    """
+    Job callback khi đến hạn task
+    Args:
+        task_id: ID của task
+        recur_type: REPEAT hoặc REMIND
+        count_limit: Số lần tối đa được phép chạy (từ COUNT trong RRULE)
+    """
+    print(f"⏰ [Scheduler] Task #{task_id} triggered (type: {recur_type}, count_limit: {count_limit})")
     
     try:
         import sys
@@ -113,17 +211,65 @@ def task_reminder_job(task_id, recur_type):
         sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
         import task_manager as tm
         
-        # Get task info
+        # QUAN TRỌNG: Dùng PostgreSQL thay vì SQLite
+        # Get task info from PostgreSQL
+        task = tm.get_task_by_id(task_id)
+        
+        if not task:
+            print(f"⚠️ [Scheduler] Task #{task_id} not found in PostgreSQL")
+            return
+        
+        # SQLite cho tracking và notification queue (temporary storage)
         conn = sqlite3.connect(os.path.join(os.path.dirname(__file__), "user_data", "users.sqlite"))
         conn.row_factory = sqlite3.Row
         cursor = conn.cursor()
-        cursor.execute("SELECT * FROM user_tasks WHERE id = ?", (task_id,))
-        task = cursor.fetchone()
         
-        if not task:
+        # Tạo bảng tracking nếu chưa có
+        cursor.execute("""
+            CREATE TABLE IF NOT EXISTS task_run_count (
+                task_id INTEGER PRIMARY KEY,
+                run_count INTEGER DEFAULT 0,
+                last_run_at DATETIME
+            )
+        """)
+        
+        # Lấy số lần đã chạy
+        cursor.execute("SELECT run_count FROM task_run_count WHERE task_id = ?", (task_id,))
+        count_row = cursor.fetchone()
+        
+        if count_row:
+            current_run = count_row[0] + 1
+        else:
+            current_run = 1
+        
+        # Kiểm tra xem đã vượt quá giới hạn chưa
+        if count_limit and current_run > count_limit:
+            print(f"🛑 [Scheduler] Task #{task_id} đã chạy {count_row[0]}/{count_limit} lần. DỪNG job.")
+            # Xóa job khỏi scheduler
+            try:
+                job_id = f"task-{task_id}"
+                SCHEDULER.remove_job(job_id)
+                print(f"✅ [Scheduler] Đã xóa job {job_id}")
+            except:
+                pass
             conn.close()
-            print(f"⚠️ [Scheduler] Task #{task_id} not found")
             return
+        
+        # Cập nhật số lần chạy
+        if count_row:
+            cursor.execute(
+                "UPDATE task_run_count SET run_count = ?, last_run_at = CURRENT_TIMESTAMP WHERE task_id = ?",
+                (current_run, task_id)
+            )
+        else:
+            cursor.execute(
+                "INSERT INTO task_run_count (task_id, run_count, last_run_at) VALUES (?, ?, CURRENT_TIMESTAMP)",
+                (task_id, current_run)
+            )
+        conn.commit()
+        
+        count_info = f" ({current_run}/{count_limit})" if count_limit else f" (lần {current_run})"
+        print(f"📊 [Scheduler] Task #{task_id} chạy lần thứ {current_run}{count_info}")
         
         # Create notification queue table if not exists
         cursor.execute("""
@@ -144,10 +290,10 @@ def task_reminder_job(task_id, recur_type):
         cursor.execute("""
             INSERT INTO notification_queue (user_email, task_id, task_title, task_description, notification_type)
             VALUES (?, ?, ?, ?, ?)
-        """, (user_email, task_id, task['title'], task['description'] or '', recur_type))
+        """, (user_email, task_id, task['title'], task.get('description') or '', recur_type))
         
         # Insert notification for assigned users
-        assigned_to = task['assigned_to']
+        assigned_to = task.get('assigned_to')
         if assigned_to:
             for email in assigned_to.split(','):
                 email = email.strip()
@@ -155,7 +301,7 @@ def task_reminder_job(task_id, recur_type):
                     cursor.execute("""
                         INSERT INTO notification_queue (user_email, task_id, task_title, task_description, notification_type)
                         VALUES (?, ?, ?, ?, ?)
-                    """, (email, task_id, task['title'], task['description'] or '', recur_type))
+                    """, (email, task_id, task['title'], task.get('description') or '', recur_type))
         
         conn.commit()
         conn.close()
@@ -165,7 +311,7 @@ def task_reminder_job(task_id, recur_type):
         if recur_type == 'REPEAT':
             print(f"🔁 [Scheduler] Creating new task from #{task_id}")
             # Clone task with new due_date based on recurrence
-            if task['recurrence_rule']:
+            if task.get('recurrence_rule'):
                 # Parse next due date from RRULE
                 # For now, just log
                 print(f"   → Would create new task based on RRULE: {task['recurrence_rule']}")
@@ -392,6 +538,41 @@ def get_users():
         print(f"❌ [API] Lỗi get_users: {e}")
         return jsonify({"error": str(e)}), 500
 
+@app.route('/api/get-filtered-tasks', methods=['GET'])
+def get_filtered_tasks():
+    """API để lấy filtered tasks từ session (cho xem_cong_viec_cua)"""
+    try:
+        # Get session_id from query param
+        session_id = request.args.get('session_id')
+        if not session_id:
+            return jsonify({"error": "Missing session_id"}), 400
+        
+        # Try to get filtered_tasks from Chainlit session
+        # Note: This is a simplified version - in production you'd need proper session management
+        # For now, we'll return all tasks if session lookup fails
+        
+        import sys
+        import os
+        sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+        import task_manager as tm
+        
+        # Fallback: get all tasks if no filter
+        user_email = request.args.get('user_email')
+        assigned_to = request.args.get('assigned_to')
+        
+        tasks = tm.get_tasks(
+            user_email=user_email if user_email else None,
+            assigned_to=assigned_to if assigned_to else None
+        )
+        
+        return jsonify({"success": True, "tasks": tasks})
+        
+    except Exception as e:
+        import traceback
+        traceback.print_exc()
+        print(f"❌ [API] Lỗi get_filtered_tasks: {e}")
+        return jsonify({"error": str(e)}), 500
+
 @app.route('/api/scheduler/jobs', methods=['GET'])
 def get_scheduler_jobs():
     """API để xem danh sách jobs trong scheduler"""
@@ -436,6 +617,10 @@ def edit_task():
         tags = data.get('tags')  # List
         recurrence_rule = data.get('recurrence_rule')  # RRULE string
         assigned_to = data.get('assigned_to')  # Comma-separated emails
+
+        # Cho phép client gửi null để clear assigned_to
+        if 'assigned_to' in data and assigned_to is None:
+            assigned_to = ''
         
         if not task_id:
             return jsonify({"error": "Missing task_id"}), 400
@@ -451,13 +636,21 @@ def edit_task():
         print(f"  - assigned_to: {assigned_to}")
         print(f"  - recurrence_rule: {recurrence_rule}")
         
-        # Get user_email from existing task (because frontend doesn't send it)
+        # Get user_email từ task hiện tại (frontend không gửi)
         existing_task = tm.get_task_by_id(task_id)
         if not existing_task:
             return jsonify({"error": "Task not found"}), 404
         
         user_email = existing_task.get('user_email', 'default@local')
         print(f"  - user_email (from DB): {user_email}")
+
+        # Chuẩn hóa danh sách người được giao trước khi cập nhật
+        old_assigned = set()
+        if existing_task.get('assigned_to'):
+            old_assigned = {e.strip() for e in existing_task['assigned_to'].split(',') if e and e.strip()}
+        new_assigned_set = {e.strip() for e in assigned_to.split(',')} if assigned_to else set()
+        new_assigned_set = {e for e in new_assigned_set if e}
+        
         
         # Update task
         success = tm.update_task(
@@ -477,6 +670,24 @@ def edit_task():
         if success:
             print(f"✅ [API] Đã cập nhật task #{task_id} (recurrence: {recurrence_rule}, assigned_to: {assigned_to})")
             
+            # Gửi notification cho users mới được giao task
+            newly_assigned = new_assigned_set - old_assigned
+            removed_assigned = old_assigned - new_assigned_set
+
+            if newly_assigned:
+                print(f"📬 [Notification] Phát hiện {len(newly_assigned)} user mới được giao: {newly_assigned}")
+                send_assignment_notification(
+                    task_id=task_id,
+                    task_title=title or existing_task.get('title', ''),
+                    task_description=description or existing_task.get('description', ''),
+                    assigned_emails=list(newly_assigned),
+                    assigned_by_email=user_email
+                )
+
+            if removed_assigned:
+                print(f"🧹 [Acknowledgment] Loại bỏ {len(removed_assigned)} user khỏi danh sách xác nhận: {removed_assigned}")
+                tm.remove_acknowledgment_requests(task_id, list(removed_assigned))
+            
             # Update scheduler with RRULE logic
             if recurrence_rule and due_date:
                 try:
@@ -492,8 +703,8 @@ def edit_task():
                     
                     # Parse due_date
                     if isinstance(due_date, str):
-                        # Try multiple formats
-                        for fmt in ['%Y-%m-%d %H:%M:%S', '%Y-%m-%d %H:%M', '%Y-%m-%dT%H:%M']:
+                        # Try multiple formats including dd/mm/yyyy
+                        for fmt in ['%d/%m/%Y %H:%M', '%Y-%m-%d %H:%M:%S', '%Y-%m-%d %H:%M', '%Y-%m-%dT%H:%M']:
                             try:
                                 start_time = datetime.strptime(due_date, fmt)
                                 break
@@ -508,18 +719,33 @@ def edit_task():
                     start_time = VN_TZ.localize(start_time) if start_time.tzinfo is None else start_time
                     
                     # Parse RRULE and create trigger
-                    trigger, recur_type = parse_rrule_to_trigger(recurrence_rule, start_time)
+                    trigger, recur_type, count_limit = parse_rrule_to_trigger(recurrence_rule, start_time)
                     
                     if trigger:
+                        # Reset run count khi update job mới
+                        conn = sqlite3.connect(os.path.join(os.path.dirname(__file__), "user_data", "users.sqlite"))
+                        cursor = conn.cursor()
+                        cursor.execute("""
+                            CREATE TABLE IF NOT EXISTS task_run_count (
+                                task_id INTEGER PRIMARY KEY,
+                                run_count INTEGER DEFAULT 0,
+                                last_run_at DATETIME
+                            )
+                        """)
+                        cursor.execute("DELETE FROM task_run_count WHERE task_id = ?", (task_id,))
+                        conn.commit()
+                        conn.close()
+                        
                         SCHEDULER.add_job(
                             task_reminder_job,
                             trigger=trigger,
                             id=job_id,
-                            args=[task_id, recur_type],
+                            args=[task_id, recur_type, count_limit],  # Truyền count_limit
                             replace_existing=True
                         )
                         next_run = SCHEDULER.get_job(job_id).next_run_time if SCHEDULER.get_job(job_id) else None
-                        print(f"✅ [Scheduler] Added job: {job_id}")
+                        count_info = f" (max {count_limit} lần)" if count_limit else ""
+                        print(f"✅ [Scheduler] Added job: {job_id}{count_info}")
                         print(f"   → Trigger: {trigger}")
                         print(f"   → Type: {recur_type}")
                         print(f"   → Next run: {next_run}")
@@ -564,10 +790,44 @@ def delete_task():
         user_email = existing_task.get('user_email', 'default@local')
         print(f"[DEBUG] Deleting task #{task_id} for user {user_email}")
         
+        # 1. Xóa scheduler job nếu có
+        try:
+            init_scheduler()
+            job_id = f"task-{task_id}"
+            SCHEDULER.remove_job(job_id)
+            print(f"🗑️ [Scheduler] Removed job: {job_id}")
+        except Exception as e:
+            print(f"⚠️ [Scheduler] Job {job_id} không tồn tại hoặc đã xóa: {e}")
+        
+        # 2. Xóa notification chưa gửi trong queue
+        try:
+            conn = sqlite3.connect(os.path.join(os.path.dirname(__file__), "user_data", "users.sqlite"))
+            cursor = conn.cursor()
+            cursor.execute("DELETE FROM notification_queue WHERE task_id = ? AND sent = 0", (task_id,))
+            deleted_count = cursor.rowcount
+            conn.commit()
+            conn.close()
+            if deleted_count > 0:
+                print(f"🗑️ [Notification] Xóa {deleted_count} notification chưa gửi cho task #{task_id}")
+        except Exception as e:
+            print(f"⚠️ [Notification] Lỗi xóa notification queue: {e}")
+        
+        # 3. Xóa run count tracking
+        try:
+            conn = sqlite3.connect(os.path.join(os.path.dirname(__file__), "user_data", "users.sqlite"))
+            cursor = conn.cursor()
+            cursor.execute("DELETE FROM task_run_count WHERE task_id = ?", (task_id,))
+            conn.commit()
+            conn.close()
+            print(f"🗑️ [Tracking] Xóa run count cho task #{task_id}")
+        except Exception as e:
+            print(f"⚠️ [Tracking] Lỗi xóa run count: {e}")
+        
+        # 4. Xóa task khỏi database
         success = tm.delete_task(task_id, user_email)
         
         if success:
-            print(f"✅ [API] Đã xóa task #{task_id}")
+            print(f"✅ [API] Đã xóa task #{task_id} và toàn bộ dữ liệu liên quan")
             return jsonify({"success": True, "message": f"Đã xóa task #{task_id}"})
         else:
             return jsonify({"error": "Task not found"}), 404
@@ -611,6 +871,60 @@ def complete_task():
         print(f"❌ [API] Lỗi complete_task: {e}")
         return jsonify({"error": str(e)}), 500
 
+@app.route('/api/acknowledge-task', methods=['POST'])
+def acknowledge_task():
+    """API để xác nhận nhận task từ TaskGrid"""
+    try:
+        data = request.json
+        task_id = data.get('task_id')
+        user_email = data.get('user_email', 'default@local')
+        
+        if not task_id:
+            return jsonify({"error": "Missing task_id"}), 400
+        
+        # Import task_manager
+        import sys
+        import os
+        sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+        import task_manager as tm
+        
+        success = tm.acknowledge_task(task_id, user_email)
+        
+        if success:
+            print(f"✅ [API] User {user_email} đã xác nhận task #{task_id}")
+            return jsonify({"success": True, "message": f"Đã xác nhận task #{task_id}"})
+        else:
+            return jsonify({"error": "Failed to acknowledge task"}), 500
+            
+    except Exception as e:
+        import traceback
+        traceback.print_exc()
+        print(f"❌ [API] Lỗi acknowledge_task: {e}")
+        return jsonify({"error": str(e)}), 500
+
+@app.route('/api/task-acknowledgments/<int:task_id>', methods=['GET'])
+def get_task_acknowledgments(task_id):
+    """API để lấy trạng thái xác nhận của task"""
+    try:
+        import sys
+        import os
+        sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+        import task_manager as tm
+        
+        ack_status = tm.get_acknowledgment_status(task_id)
+        
+        return jsonify({
+            "success": True,
+            "task_id": task_id,
+            "acknowledgments": ack_status
+        })
+            
+    except Exception as e:
+        import traceback
+        traceback.print_exc()
+        print(f"❌ [API] Lỗi get_task_acknowledgments: {e}")
+        return jsonify({"error": str(e)}), 500
+
 @app.route('/api/register-fcm-token', methods=['POST'])
 def register_fcm_token():
     """API để đăng ký FCM token từ frontend"""
@@ -635,13 +949,374 @@ def register_fcm_token():
         conn.commit()
         conn.close()
         
-        print(f"✅ [API] Registered FCM token for {user_email}")
-        return jsonify({"success": True, "message": "FCM token registered successfully"})
+        return jsonify({"success": True, "message": "Token registered"})
         
     except Exception as e:
         import traceback
         traceback.print_exc()
-        print(f"❌ [API] Error registering FCM token: {e}")
+        return jsonify({"error": str(e)}), 500
+
+# Global storage for user selections
+USER_SELECTIONS = {}
+
+@app.route('/api/store-selection', methods=['POST', 'OPTIONS'])
+def store_selection():
+    """API lưu selection từ UserGrid vào memory và trả về task data nếu là filter"""
+    # Handle preflight
+    if request.method == 'OPTIONS':
+        return jsonify({"success": True}), 200
+    
+    try:
+        print(f"[Store Selection] Received request: {request.json}")
+        data = request.json
+        selected_emails = data.get('selected_emails', [])
+        context = data.get('context', 'task')
+        action_type = data.get('action_type', 'select')
+        
+        if not selected_emails:
+            return jsonify({"error": "No users selected"}), 400
+        
+        # Generate unique ID
+        import uuid, time
+        selection_id = str(uuid.uuid4())[:8]
+        
+        # Store in global dict with timestamp
+        USER_SELECTIONS[selection_id] = {
+            'selected_emails': selected_emails,
+            'context': context,
+            'timestamp': time.time(),
+            'action_type': action_type
+        }
+        
+        print(f"[Store Selection] ID={selection_id}, Emails={selected_emails}, Context={context}")
+        
+        response_data = {
+            "success": True,
+            "selection_id": selection_id,
+            "count": len(selected_emails)
+        }
+        
+        # If filter mode, fetch tasks immediately
+        if action_type == 'filter':
+            # Get current user from request (need to pass from frontend)
+            current_user = data.get('current_user_email')
+            if current_user:
+                import sys
+                import os
+                sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+                import task_manager as tm
+                
+                # Get tasks for selected users
+                all_tasks = []
+                for email in selected_emails:
+                    tasks = tm.get_tasks(
+                        user_email=None,
+                        assigned_to=email,
+                        status=None
+                    )
+                    # Filter: only tasks created by current user
+                    filtered = [t for t in tasks if t.get('assigned_by') == current_user]
+                    all_tasks.extend(filtered)
+                
+                response_data['tasks'] = all_tasks
+                response_data['task_count'] = len(all_tasks)
+        
+        return jsonify(response_data)
+        
+    except Exception as e:
+        import traceback
+        traceback.print_exc()
+        return jsonify({"error": str(e)}), 500
+
+@app.route('/api/get-pending-selection', methods=['GET'])
+def get_pending_selection():
+    """Get pending user selection for a specific user email."""
+    try:
+        current_user = request.args.get('user_email')
+        if not current_user:
+            return jsonify({"success": False, "error": "Missing user_email"}), 400
+        
+        # Find matching selection for this user
+        for sel_id, sel_data in USER_SELECTIONS.items():
+            if sel_data.get('context') == 'filter':
+                # Check if created recently (within last 2 minutes)
+                import time
+                if time.time() - sel_data.get('timestamp', 0) < 120:
+                    return jsonify({
+                        "success": True,
+                        "selection_id": sel_id,
+                        "selected_emails": sel_data.get('selected_emails', []),
+                        "context": sel_data.get('context')
+                    })
+        
+        return jsonify({"success": False, "message": "No pending selection"})
+        
+    except Exception as e:
+        logging.error(f"[Get Pending Selection] Error: {e}")
+        import traceback
+        traceback.print_exc()
+        return jsonify({"error": str(e)}), 500
+
+@app.route('/api/clear-selection', methods=['POST'])
+def clear_selection():
+    """Clear a pending user selection."""
+    try:
+        data = request.json or {}
+        user_email = data.get('user_email')
+        
+        if not user_email:
+            return jsonify({"success": False, "error": "Missing user_email"}), 400
+        
+        # Remove all filter selections (they're temporary)
+        cleared = 0
+        to_remove = []
+        for sel_id, sel_data in USER_SELECTIONS.items():
+            if sel_data.get('context') == 'filter':
+                to_remove.append(sel_id)
+        
+        for sel_id in to_remove:
+            del USER_SELECTIONS[sel_id]
+            cleared += 1
+        
+        return jsonify({"success": True, "cleared_count": cleared})
+        
+    except Exception as e:
+        logging.error(f"[Clear Selection] Error: {e}")
+        import traceback
+        traceback.print_exc()
+        return jsonify({"error": str(e)}), 500
+
+# Global storage for programmatic messages
+PENDING_MESSAGES = {}
+
+@app.route('/api/send-message', methods=['POST', 'OPTIONS'])
+def send_message():
+    """Store message to be processed by Chainlit on_message handler"""
+    if request.method == 'OPTIONS':
+        return '', 204
+    
+    try:
+        data = request.json
+        user_email = data.get('user_email')
+        message_text = data.get('message_text')
+        
+        if not user_email or not message_text:
+            return jsonify({"error": "Missing user_email or message_text"}), 400
+        
+        # Store message to be picked up by on_message
+        PENDING_MESSAGES[user_email] = {
+            'text': message_text,
+            'timestamp': datetime.now().isoformat()
+        }
+        
+        logging.info(f"[API] Stored pending message for {user_email}: {message_text}")
+        return jsonify({"success": True, "message": "Message stored for processing"})
+        
+    except Exception as e:
+        logging.error(f"[Send Message] Error: {e}")
+        import traceback
+        traceback.print_exc()
+        return jsonify({"error": str(e)}), 500
+
+@app.route('/api/get-pending-message', methods=['POST', 'OPTIONS'])
+def get_pending_message():
+    """Retrieve and clear pending message for user"""
+    if request.method == 'OPTIONS':
+        return '', 204
+    
+    try:
+        data = request.json
+        user_email = data.get('user_email')
+        
+        if not user_email:
+            return jsonify({"error": "Missing user_email"}), 400
+        
+        # Get and remove pending message
+        pending = PENDING_MESSAGES.pop(user_email, None)
+        
+        if pending:
+            logging.info(f"[API] Retrieved pending message for {user_email}: {pending['text']}")
+            return jsonify({"success": True, "message": pending})
+        else:
+            return jsonify({"success": True, "message": None})
+        
+    except Exception as e:
+        logging.error(f"[Get Pending Message] Error: {e}")
+        import traceback
+        traceback.print_exc()
+        return jsonify({"error": str(e)}), 500
+
+@app.route('/api/filter-user-tasks', methods=['POST', 'OPTIONS'])
+def filter_user_tasks():
+    """Handle user selection for filtering tasks - returns task data immediately (supports multi-select)"""
+    if request.method == 'OPTIONS':
+        return '', 204
+    
+    try:
+        import task_manager as tm
+        
+        data = request.json
+        selected_emails = data.get('selected_emails')  # Now accepts array of emails
+        current_user_email = data.get('current_user_email')
+        
+        if not selected_emails or not current_user_email:
+            return jsonify({"error": "Missing required fields"}), 400
+        
+        # Support both single email (string) and multiple emails (array)
+        if isinstance(selected_emails, str):
+            selected_emails = [selected_emails]
+        
+        logging.info(f"[Filter Tasks] User={current_user_email}, Targets={selected_emails}")
+        
+        # Get tasks for all selected users
+        all_filtered_tasks = []
+        for email in selected_emails:
+            tasks = tm.get_tasks(
+                user_email=None,
+                assigned_to=email,
+                status=None
+            )
+            # Filter: only tasks created by current user
+            filtered = [t for t in tasks if t.get('assigned_by') == current_user_email]
+            all_filtered_tasks.extend(filtered)
+        
+        filtered_tasks = all_filtered_tasks
+        
+        if not filtered_tasks:
+            return jsonify({
+                "success": True,
+                "tasks": [],
+                "message": f"Bạn chưa giao công việc nào cho {selected_email}"
+            })
+        
+        # Get user names
+        all_users = tm.get_all_users()
+        user_name_map = {u['email']: u.get('name') or u['email'].split('@')[0] for u in all_users}
+        
+        # Build task data
+        task_data = []
+        for task in filtered_tasks:
+            import json
+            tags_list = task.get('tags', [])
+            if isinstance(tags_list, str):
+                try:
+                    tags_list = json.loads(tags_list)
+                except:
+                    tags_list = []
+            
+            due_date = task.get('due_date')
+            if due_date and hasattr(due_date, 'strftime'):
+                due_date = due_date.strftime('%d/%m/%Y %H:%M')
+            elif due_date:
+                due_date = str(due_date)
+            
+            task_data.append({
+                "id": task['id'],
+                "title": task['title'],
+                "description": task.get('description', ''),
+                "due_date": due_date,
+                "priority": task.get('priority', 'medium'),
+                "tags": tags_list,
+                "is_completed": task.get('is_completed', False),
+                "recurrence_rule": task.get('recurrence_rule', ''),
+                "assigned_to": task.get('assigned_to', ''),
+                "assigned_to_name": user_name_map.get(task.get('assigned_to', ''), ''),
+                "assigned_by": task.get('assigned_by', ''),
+                "assigned_by_name": user_name_map.get(task.get('assigned_by', ''), ''),
+                "user_email": current_user_email,
+                "acknowledgments": []
+            })
+        
+        target_name = user_name_map.get(selected_email, selected_email.split('@')[0])
+        
+        return jsonify({
+            "success": True,
+            "tasks": task_data,
+            "target_name": target_name,
+            "task_count": len(task_data)
+        })
+        
+    except Exception as e:
+        logging.error(f"[Filter Tasks] Error: {e}")
+        import traceback
+        traceback.print_exc()
+        return jsonify({"error": str(e)}), 500
+
+@app.route('/api/user-selection-assign', methods=['POST'])
+def user_selection_assign():
+    """API xử lý chọn user để giao việc"""
+    try:
+        data = request.json
+        selected_emails = data.get('selected_emails', [])
+        context = data.get('context', 'task')
+        
+        if not selected_emails:
+            return jsonify({"error": "No users selected"}), 400
+        
+        # Store in global variable or session (simplified for now)
+        # In production, use proper session management
+        print(f"[User Selection Assign] Selected: {selected_emails}, Context: {context}")
+        
+        # TODO: Trigger task creation with selected users
+        # For now, just return success
+        return jsonify({
+            "success": True,
+            "message": f"Đã chọn {len(selected_emails)} user",
+            "selected_emails": selected_emails
+        })
+        
+    except Exception as e:
+        import traceback
+        traceback.print_exc()
+        return jsonify({"error": str(e)}), 500
+
+@app.route('/api/user-selection-filter', methods=['POST'])
+def user_selection_filter():
+    """API xử lý chọn user để xem công việc (filter)"""
+    try:
+        data = request.json
+        selected_emails = data.get('selected_emails', [])
+        context = data.get('context', 'filter')
+        
+        if not selected_emails:
+            return jsonify({"error": "No users selected"}), 400
+        
+        print(f"[User Selection Filter] Selected: {selected_emails}, Context: {context}")
+        
+        # Get tasks for selected users
+        import sys
+        import os
+        sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+        import task_manager as tm
+        
+        # Get current user from session (simplified - in production use proper auth)
+        # For now, we'll need to pass user_email from frontend
+        user_email = data.get('current_user_email')
+        
+        if not user_email:
+            return jsonify({"error": "Missing current_user_email"}), 400
+        
+        # Get tasks for all selected users
+        all_tasks = []
+        for email in selected_emails:
+            tasks = tm.get_tasks(
+                user_email=None,
+                assigned_to=email,
+                status=None
+            )
+            # Filter: only tasks created by current user
+            filtered = [t for t in tasks if t.get('assigned_by') == user_email]
+            all_tasks.extend(filtered)
+        
+        return jsonify({
+            "success": True,
+            "tasks": all_tasks,
+            "selected_count": len(selected_emails)
+        })
+        
+    except Exception as e:
+        import traceback
+        traceback.print_exc()
         return jsonify({"error": str(e)}), 500
 
 if __name__ == '__main__':

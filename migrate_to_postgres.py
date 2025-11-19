@@ -12,7 +12,6 @@ load_dotenv()
 from postgres_utils import (
     test_connection,
     init_connection_pool,
-    init_pgvector_extension,
     execute_query,
     close_connection_pool
 )
@@ -194,9 +193,8 @@ def main():
             print("❌ Cannot connect to PostgreSQL. Check your .env configuration.")
             return
         
-        # Initialize pgvector
-        print("\n🚀 Initializing pgvector extension...")
-        init_pgvector_extension()
+        # pgvector extension already enabled
+        print("\n✅ pgvector extension is enabled")
         
     except Exception as e:
         print(f"❌ Error connecting to PostgreSQL: {e}")

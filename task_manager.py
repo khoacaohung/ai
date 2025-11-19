@@ -56,7 +56,7 @@ def create_task(
 ) -> int:
     """Tạo task mới trong PostgreSQL"""
     tags_str = json.dumps(tags) if tags else None
-    due_date_str = due_date.strftime('%Y-%m-%d %H:%M:%S') if due_date else None
+    due_date_str = due_date.strftime('%d/%m/%Y %H:%M') if due_date else None
     
     query = """
         INSERT INTO tasks 
@@ -203,7 +203,7 @@ def update_task(
         if isinstance(due_date, str):
             params.append(due_date)
         else:
-            params.append(due_date.strftime('%Y-%m-%d %H:%M:%S'))
+            params.append(due_date.strftime('%d/%m/%Y %H:%M'))
     
     if priority is not None:
         updates.append("priority = %s")
@@ -349,3 +349,117 @@ def get_task_stats(user_email: str) -> Dict:
 def migrate_task_schema():
     """No-op - table đã được tạo trong PostgreSQL"""
     pass
+
+# =========================================================
+# TASK ACKNOWLEDGMENTS - Xác nhận nhận task
+# =========================================================
+
+def create_acknowledgment_request(task_id: int, user_email: str) -> bool:
+    """
+    Tạo yêu cầu xác nhận nhận task cho user.
+    Returns True if created successfully.
+    """
+    try:
+        execute_query(
+            """
+            INSERT INTO task_acknowledgments (task_id, user_email, acknowledged)
+            VALUES (%s, %s, FALSE)
+            ON CONFLICT (task_id, user_email) DO NOTHING
+            """,
+            params=(task_id, user_email)
+        )
+        return True
+    except Exception as e:
+        print(f"❌ [Task Ack] Error creating acknowledgment: {e}")
+        return False
+
+def acknowledge_task(task_id: int, user_email: str) -> bool:
+    """
+    User xác nhận nhận task.
+    Returns True if acknowledged successfully.
+    """
+    try:
+        execute_query(
+            """
+            UPDATE task_acknowledgments
+            SET acknowledged = TRUE, acknowledged_at = NOW()
+            WHERE task_id = %s AND user_email = %s
+            """,
+            params=(task_id, user_email)
+        )
+        return True
+    except Exception as e:
+        print(f"❌ [Task Ack] Error acknowledging task: {e}")
+        return False
+
+def get_acknowledgment_status(task_id: int) -> List[Dict]:
+    """
+    Lấy trạng thái xác nhận của tất cả users được giao task.
+    Returns list of {user_email, acknowledged, acknowledged_at}
+    """
+    try:
+        rows = execute_query(
+            """
+            SELECT user_email, acknowledged, acknowledged_at
+            FROM task_acknowledgments
+            WHERE task_id = %s
+            ORDER BY user_email
+            """,
+            params=(task_id,),
+            fetch=True
+        )
+        return [dict(row) for row in rows] if rows else []
+    except Exception as e:
+        print(f"❌ [Task Ack] Error getting acknowledgment status: {e}")
+        return []
+
+def remove_acknowledgment_requests(task_id: int, user_emails: List[str]) -> None:
+    """Xóa yêu cầu xác nhận cho các user không còn được giao task."""
+    if not user_emails:
+        return
+
+    cleaned_emails = [email.strip() for email in user_emails if email and email.strip()]
+    if not cleaned_emails:
+        return
+
+    try:
+        placeholders = ','.join(['%s'] * len(cleaned_emails))
+        query = f"DELETE FROM task_acknowledgments WHERE task_id = %s AND user_email IN ({placeholders})"
+        params = tuple([task_id, *cleaned_emails])
+        execute_query(query, params=params, fetch=False)
+        print(f"🗑️ [Task Ack] Removed acknowledgment requests for task #{task_id}: {cleaned_emails}")
+    except Exception as e:
+        print(f"❌ [Task Ack] Error removing acknowledgment requests: {e}")
+
+def get_pending_acknowledgments(user_email: str) -> List[Dict]:
+    """
+    Lấy danh sách tasks chưa xác nhận của user.
+    Returns list of tasks with acknowledgment info.
+    """
+    try:
+        rows = execute_query(
+            """
+            SELECT t.*, ta.acknowledged, ta.created_at as ack_created_at
+            FROM tasks t
+            INNER JOIN task_acknowledgments ta ON t.id = ta.task_id
+            WHERE ta.user_email = %s AND ta.acknowledged = FALSE
+            ORDER BY t.due_date ASC
+            """,
+            params=(user_email,),
+            fetch=True
+        )
+        
+        tasks = []
+        for row in rows:
+            task = dict(row)
+            if task.get('tags'):
+                try:
+                    task['tags'] = json.loads(task['tags'])
+                except:
+                    task['tags'] = []
+            tasks.append(task)
+        
+        return tasks
+    except Exception as e:
+        print(f"❌ [Task Ack] Error getting pending acknowledgments: {e}")
+        return []

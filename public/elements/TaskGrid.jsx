@@ -10,12 +10,45 @@ export default function TaskGrid() {
   const [allUsers, setAllUsers] = React.useState([]);
   const [userSearch, setUserSearch] = React.useState('');
   const [activeFormTab, setActiveFormTab] = React.useState('general');
+  
+  // Filter states
+  const [showFilters, setShowFilters] = React.useState(false);
+  const [filterTaskSearch, setFilterTaskSearch] = React.useState('');
+  const [filterFromDate, setFilterFromDate] = React.useState('');
+  const [filterToDate, setFilterToDate] = React.useState('');
+  const [filterCreatedBy, setFilterCreatedBy] = React.useState('');
+  const [filterAssignedTo, setFilterAssignedTo] = React.useState([]); // Changed to array for multi-select
+  const [filterAssignedToSearch, setFilterAssignedToSearch] = React.useState(''); // Search for assigned to filter
+  const [filterPriority, setFilterPriority] = React.useState('');
+  const [filterStatus, setFilterStatus] = React.useState('');
 
   const formTabs = [
     { id: 'general', label: 'Thông tin' },
     { id: 'assign', label: 'Giao việc' },
     { id: 'recurrence', label: 'Lặp lại' }
   ];
+
+  // Helper: Convert dd/mm/yyyy HH:MM to datetime-local format (yyyy-MM-ddTHH:mm)
+  const convertToDatetimeLocal = (dateStr) => {
+    if (!dateStr) return '';
+    // Check if already in dd/mm/yyyy format
+    const ddmmyyyyPattern = /(\d{2})\/(\d{2})\/(\d{4})\s+(\d{2}):(\d{2})/;
+    const match = dateStr.match(ddmmyyyyPattern);
+    if (match) {
+      const [_, day, month, year, hour, minute] = match;
+      return `${year}-${month}-${day}T${hour}:${minute}`;
+    }
+    // Fallback for other formats
+    return dateStr.replace(' ', 'T').substring(0, 16);
+  };
+
+  // Helper: Convert datetime-local to dd/mm/yyyy HH:MM format
+  const convertFromDatetimeLocal = (dateStr) => {
+    if (!dateStr) return null;
+    const [date, time] = dateStr.split('T');
+    const [year, month, day] = date.split('-');
+    return `${day}/${month}/${year} ${time}:00`;
+  };
 
   // Load users on mount
   React.useEffect(() => {
@@ -29,10 +62,98 @@ export default function TaskGrid() {
       .catch(err => console.error('Failed to load users:', err));
   }, []);
 
+  // Listen for filter events from TaskFilterPanel
+  React.useEffect(() => {
+    const handleFilterApplied = (event) => {
+      const { tasks: newTasks, selectedUsers } = event.detail;
+      // Update tasks
+      if (newTasks) {
+        setTasks(newTasks);
+      }
+      // Always sync filterAssignedTo with selectedUsers
+      if (selectedUsers) {
+        setFilterAssignedTo(selectedUsers.map(u => u.email));
+      } else {
+        setFilterAssignedTo([]);
+      }
+    };
+    
+    const handleFilterReset = () => {
+      // Reset to initial tasks
+      setTasks(initialTasks);
+      setFilterAssignedTo([]);
+      setFilterTaskSearch('');
+      setFilterFromDate('');
+      setFilterToDate('');
+      setFilterCreatedBy('');
+      setFilterPriority('');
+      setFilterStatus('');
+    };
+    
+    window.addEventListener('taskFilterApplied', handleFilterApplied);
+    window.addEventListener('taskFilterReset', handleFilterReset);
+    
+    return () => {
+      window.removeEventListener('taskFilterApplied', handleFilterApplied);
+      window.removeEventListener('taskFilterReset', handleFilterReset);
+    };
+  }, [initialTasks]);
+
   const priorityColors = {
     high: '#ef4444',
     medium: '#f59e0b',
     low: '#10b981'
+  };
+
+  // Apply filters to tasks
+  const filteredTasks = tasks.filter(task => {
+    // Task search
+    if (filterTaskSearch) {
+      const query = filterTaskSearch.toLowerCase();
+      const title = (task.title || '').toLowerCase();
+      const desc = (task.description || '').toLowerCase();
+      if (!title.includes(query) && !desc.includes(query)) return false;
+    }
+    
+    // Date range
+    if (filterFromDate && task.due_date) {
+      if (task.due_date < filterFromDate) return false;
+    }
+    if (filterToDate && task.due_date) {
+      if (task.due_date > filterToDate) return false;
+    }
+    
+    // Created by
+    if (filterCreatedBy && task.assigned_by !== filterCreatedBy) return false;
+    
+    // Assigned to - check if any selected email is in task's assigned list
+    if (filterAssignedTo && filterAssignedTo.length > 0) {
+      const assignedEmails = task.assigned_to ? task.assigned_to.split(',').map(e => e.trim()) : [];
+      const hasMatch = filterAssignedTo.some(selectedEmail => assignedEmails.includes(selectedEmail));
+      if (!hasMatch) return false;
+    }
+    
+    // Priority
+    if (filterPriority && task.priority !== filterPriority) return false;
+    
+    // Status
+    if (filterStatus) {
+      if (filterStatus === 'completed' && !task.is_completed) return false;
+      if (filterStatus === 'pending' && task.is_completed) return false;
+    }
+    
+    return true;
+  });
+
+  // Reset all filters
+  const handleResetFilters = () => {
+    setFilterTaskSearch('');
+    setFilterFromDate('');
+    setFilterToDate('');
+    setFilterCreatedBy('');
+    setFilterAssignedTo([]);
+    setFilterPriority('');
+    setFilterStatus('');
   };
 
   const handleComplete = async (task, e) => {
@@ -63,6 +184,48 @@ export default function TaskGrid() {
         alert('❌ Không thể kết nối server');
       }
     };
+
+  const handleAcknowledge = async (task, e) => {
+    e.preventDefault();
+    e.stopPropagation();
+    if (!confirm(`Xác nhận nhận task: "${task.title}"?`)) return;
+    
+    try {
+      const res = await fetch('http://localhost:8001/api/acknowledge-task', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          task_id: task.id,
+          user_email: task.user_email || 'default@local'
+        })
+      });
+
+      if (res.ok) {
+        // Cập nhật acknowledgments trong task
+        setTasks(prev => prev.map(t => {
+          if (t.id === task.id) {
+            const acks = t.acknowledgments || [];
+            const existingAckIndex = acks.findIndex(a => a.user_email === task.user_email);
+            
+            if (existingAckIndex >= 0) {
+              acks[existingAckIndex] = { ...acks[existingAckIndex], acknowledged: 1 };
+            } else {
+              acks.push({ user_email: task.user_email, acknowledged: 1 });
+            }
+            
+            return { ...t, acknowledgments: acks };
+          }
+          return t;
+        }));
+        alert('✅ Đã xác nhận nhận task!');
+      } else {
+        alert('⚠️ Lỗi khi xác nhận');
+      }
+    } catch (err) {
+      console.error('acknowledge-task error:', err);
+      alert('❌ Không thể kết nối server');
+    }
+  };
 
     const handleDelete = async (task, e) => {
       e.preventDefault();
@@ -131,32 +294,71 @@ export default function TaskGrid() {
       task_id: task.id,
       title: task.title,
       description: task.description || '',
-      due_date: task.due_date ? task.due_date.replace(' ', 'T').substring(0, 16) : '', // Format for datetime-local
+      due_date: task.due_date ? convertToDatetimeLocal(task.due_date) : '', // Format for datetime-local
       priority: task.priority || 'medium',
       tags: (task.tags || []).join(', '),
-      assigned_to: task.assigned_to ? task.assigned_to.split(',') : [], // Multi-select array
+      assigned_to: task.assigned_to ? task.assigned_to.split(',').map(e => e.trim()).filter(Boolean) : [], // Multi-select array
       recurrence_type: recurrence.type,
       recurrence_freq: recurrence.freq,
       recurrence_interval: recurrence.interval,
       recurrence_byday: recurrence.byday,
       recurrence_count: recurrence.count,
-      recurrence_until: recurrence.until
+      recurrence_until: recurrence.until,
+      acknowledgments: task.acknowledgments || []
     });
     setUserSearch(''); // Reset search
+    
+    // Fetch acknowledgment status for assigned users
+    if (task.assigned_to) {
+      fetch(`http://localhost:8001/api/task-acknowledgments/${task.id}`)
+        .then(res => res.json())
+        .then(data => {
+          if (data.success) {
+            setEditForm(prev => {
+              const selectionSet = new Set(prev.assigned_to || []);
+              const acknowledgments = (data.acknowledgments || []).filter(ack => selectionSet.has(ack.user_email));
+              return {
+                ...prev,
+                acknowledgments
+              };
+            });
+          }
+        })
+        .catch(err => console.error('Error fetching acknowledgments:', err));
+    }
+    
     setEditModal(task);
   };
 
   const toggleUserSelection = (email) => {
-    const current = editForm.assigned_to || [];
-    const newSelection = current.includes(email)
-      ? current.filter(e => e !== email)
-      : [...current, email];
-    setEditForm({...editForm, assigned_to: newSelection});
+    setEditForm(prev => {
+      const current = prev.assigned_to || [];
+      const newSelection = current.includes(email)
+        ? current.filter(e => e !== email)
+        : [...current, email];
+      const normalizedSelection = newSelection.map(item => item.trim()).filter(Boolean);
+      const selectionSet = new Set(normalizedSelection);
+      const filteredAcks = (prev.acknowledgments || []).filter(ack => selectionSet.has(ack.user_email));
+      return {
+        ...prev,
+        assigned_to: normalizedSelection,
+        acknowledgments: filteredAcks
+      };
+    });
   };
 
   const removeUser = (email) => {
-    const newSelection = (editForm.assigned_to || []).filter(e => e !== email);
-    setEditForm({...editForm, assigned_to: newSelection});
+    setEditForm(prev => {
+      const newSelection = (prev.assigned_to || []).filter(e => e !== email);
+      const normalizedSelection = newSelection.map(item => item.trim()).filter(Boolean);
+      const selectionSet = new Set(normalizedSelection);
+      const filteredAcks = (prev.acknowledgments || []).filter(ack => selectionSet.has(ack.user_email));
+      return {
+        ...prev,
+        assigned_to: normalizedSelection,
+        acknowledgments: filteredAcks
+      };
+    });
   };
 
   const filteredUsers = allUsers.filter(user => {
@@ -196,6 +398,10 @@ export default function TaskGrid() {
     }
     
     try {
+      const assignedJoined = editForm.assigned_to && editForm.assigned_to.length
+        ? editForm.assigned_to.map(e => e.trim()).filter(Boolean).join(',')
+        : '';
+      const assignedSet = new Set((editForm.assigned_to || []).map(e => e.trim()).filter(Boolean));
       const res = await fetch('http://localhost:8001/api/edit-task', {
         method: 'POST',
         headers: {'Content-Type': 'application/json'},
@@ -203,10 +409,10 @@ export default function TaskGrid() {
           task_id: editForm.task_id,
           title: editForm.title,
           description: editForm.description,
-          due_date: editForm.due_date ? editForm.due_date.replace('T', ' ') + ':00' : null, // Convert back to SQL format
+          due_date: convertFromDatetimeLocal(editForm.due_date), // Convert back to dd/mm/yyyy format
           priority: editForm.priority,
           tags: editForm.tags.split(',').map(t => t.trim()).filter(t => t),
-          assigned_to: editForm.assigned_to ? editForm.assigned_to.join(',') : null,
+          assigned_to: assignedJoined,
           recurrence_rule: recurrence_rule
         })
       });
@@ -221,7 +427,9 @@ export default function TaskGrid() {
             description: editForm.description,
             due_date: editForm.due_date,
             priority: editForm.priority,
-            tags: editForm.tags.split(',').map(t => t.trim()).filter(t => t)
+            tags: editForm.tags.split(',').map(t => t.trim()).filter(t => t),
+            assigned_to: assignedJoined,
+            acknowledgments: (t.acknowledgments || []).filter(ack => assignedSet.has(ack.user_email))
           } : t
         ));
         setEditModal(null);
@@ -421,18 +629,32 @@ export default function TaskGrid() {
       .tg-modal {
         background: white;
         border-radius: 12px;
-        padding: 24px;
         max-width: 1000px;
         width: 90%;
         max-height: 85vh;
-        overflow-y: auto;
         box-shadow: 0 20px 60px rgba(0,0,0,0.3);
+        display: flex;
+        flex-direction: column;
+        overflow: hidden;
       }
       .tg-modal-title {
         font-size: 20px;
         font-weight: 700;
-        margin-bottom: 20px;
+        padding: 24px 24px 16px;
         color: #1f2937;
+        border-bottom: 1px solid #e5e7eb;
+        flex-shrink: 0;
+      }
+      .tg-modal-body {
+        flex: 1;
+        overflow-y: auto;
+        padding: 20px 24px;
+      }
+      .tg-modal-footer {
+        padding: 16px 24px;
+        border-top: 1px solid #e5e7eb;
+        background: #f9fafb;
+        flex-shrink: 0;
       }
       .tg-form-row {
         display: grid;
@@ -488,7 +710,7 @@ export default function TaskGrid() {
       }
       .tg-user-list {
         width: 100%;
-        max-height: 200px;
+        max-height: 160px;
         overflow-y: auto;
         border: 1px solid #d1d5db;
         border-top: none;
@@ -496,12 +718,13 @@ export default function TaskGrid() {
         background: white;
       }
       .tg-user-item {
-        padding: 8px 10px;
+        padding: 6px 10px;
         cursor: pointer;
         display: flex;
         align-items: center;
         gap: 8px;
-        font-size: 14px;
+        font-size: 13px;
+        line-height: 1.4;
       }
       .tg-user-item:hover {
         background: #f3f4f6;
@@ -546,7 +769,7 @@ export default function TaskGrid() {
       .tg-form-actions {
         display: flex;
         gap: 10px;
-        margin-top: 20px;
+        justify-content: flex-end;
       }
       .tg-btn-save {
         flex: 1;
@@ -577,6 +800,319 @@ export default function TaskGrid() {
       style: { fontSize: '22px', fontWeight: 700, marginBottom: '20px', color: '#1f2937' }, 
       key: 'title' 
     }, title),
+    
+    // Filter Panel (collapsible)
+    React.createElement('div', { 
+      style: { 
+        background: 'white', 
+        borderRadius: '12px', 
+        padding: '15px', 
+        marginBottom: '20px',
+        border: '1px solid #e5e7eb',
+        boxShadow: '0 1px 3px rgba(0,0,0,0.1)'
+      }, 
+      key: 'filters' 
+    }, [
+      // Filter Toggle Button
+      React.createElement('button', {
+        onClick: () => setShowFilters(!showFilters),
+        style: {
+          width: '100%',
+          padding: '10px',
+          background: '#f3f4f6',
+          border: 'none',
+          borderRadius: '8px',
+          cursor: 'pointer',
+          fontWeight: 600,
+          fontSize: '14px',
+          display: 'flex',
+          justifyContent: 'space-between',
+          alignItems: 'center'
+        },
+        key: 'toggle'
+      }, [
+        React.createElement('span', { key: 'text' }, '🔍 Bộ lọc'),
+        React.createElement('span', { key: 'icon' }, showFilters ? '▼' : '▶')
+      ]),
+      
+      // Filter Form (shown when showFilters is true)
+      showFilters && React.createElement('div', { 
+        style: { marginTop: '15px' },
+        key: 'form'
+      }, [
+        // Filter Grid
+        React.createElement('div', { 
+          style: { 
+            display: 'grid', 
+            gridTemplateColumns: 'repeat(auto-fit, minmax(200px, 1fr))', 
+            gap: '12px',
+            marginBottom: '15px'
+          },
+          key: 'grid'
+        }, [
+          // Task Search
+          React.createElement('div', { key: 'search' }, [
+            React.createElement('label', { 
+              style: { display: 'block', fontSize: '12px', fontWeight: 600, marginBottom: '5px', color: '#374151' },
+              key: 'label'
+            }, 'Tìm task'),
+            React.createElement('input', {
+              type: 'text',
+              placeholder: 'Tên task...',
+              value: filterTaskSearch,
+              onChange: (e) => setFilterTaskSearch(e.target.value),
+              style: {
+                width: '100%',
+                padding: '8px 10px',
+                border: '1px solid #d1d5db',
+                borderRadius: '6px',
+                fontSize: '14px',
+                boxSizing: 'border-box'
+              },
+              key: 'input'
+            })
+          ]),
+          
+          // From Date
+          React.createElement('div', { key: 'from' }, [
+            React.createElement('label', { 
+              style: { display: 'block', fontSize: '12px', fontWeight: 600, marginBottom: '5px', color: '#374151' },
+              key: 'label'
+            }, 'Từ ngày'),
+            React.createElement('input', {
+              type: 'date',
+              value: filterFromDate,
+              onChange: (e) => setFilterFromDate(e.target.value),
+              style: {
+                width: '100%',
+                padding: '8px 10px',
+                border: '1px solid #d1d5db',
+                borderRadius: '6px',
+                fontSize: '14px',
+                boxSizing: 'border-box'
+              },
+              key: 'input'
+            })
+          ]),
+          
+          // To Date
+          React.createElement('div', { key: 'to' }, [
+            React.createElement('label', { 
+              style: { display: 'block', fontSize: '12px', fontWeight: 600, marginBottom: '5px', color: '#374151' },
+              key: 'label'
+            }, 'Đến ngày'),
+            React.createElement('input', {
+              type: 'date',
+              value: filterToDate,
+              onChange: (e) => setFilterToDate(e.target.value),
+              style: {
+                width: '100%',
+                padding: '8px 10px',
+                border: '1px solid #d1d5db',
+                borderRadius: '6px',
+                fontSize: '14px',
+                boxSizing: 'border-box'
+              },
+              key: 'input'
+            })
+          ]),
+          
+          // Created By
+          React.createElement('div', { key: 'creator' }, [
+            React.createElement('label', { 
+              style: { display: 'block', fontSize: '12px', fontWeight: 600, marginBottom: '5px', color: '#374151' },
+              key: 'label'
+            }, 'Người tạo'),
+            React.createElement('select', {
+              value: filterCreatedBy,
+              onChange: (e) => setFilterCreatedBy(e.target.value),
+              style: {
+                width: '100%',
+                padding: '8px 10px',
+                border: '1px solid #d1d5db',
+                borderRadius: '6px',
+                fontSize: '14px',
+                boxSizing: 'border-box'
+              },
+              key: 'input'
+            }, [
+              React.createElement('option', { value: '', key: 'all' }, 'Tất cả'),
+              ...allUsers.map((user, idx) =>
+                React.createElement('option', { 
+                  value: user.email, 
+                  key: idx 
+                }, user.name || user.email.split('@')[0])
+              )
+            ])
+          ]),
+          
+          // Assigned To (Multi-select with checkboxes)
+          React.createElement('div', { key: 'assigned' }, [
+            React.createElement('label', {
+              style: { display: 'block', fontSize: '12px', fontWeight: 600, marginBottom: '5px', color: '#374151' },
+              key: 'label'
+            }, `Người nhận ${filterAssignedTo.length > 0 ? `(${filterAssignedTo.length})` : ''}`),
+            React.createElement('div', {
+              style: {
+                maxHeight: '200px',
+                overflow: 'auto',
+                border: '1px solid #d1d5db',
+                borderRadius: '6px',
+                padding: '8px',
+                fontSize: '14px',
+                boxSizing: 'border-box'
+              },
+              key: 'input'
+            }, [
+              React.createElement('input', {
+                type: 'text',
+                placeholder: 'Tìm kiếm người nhận...',
+                value: filterAssignedToSearch,
+                onChange: e => setFilterAssignedToSearch(e.target.value),
+                style: { marginBottom: '8px', width: '100%', padding: '6px', fontSize: '14px', borderRadius: '4px', border: '1px solid #d1d5db' },
+                key: 'searchbox'
+              }),
+              // "All" option
+              React.createElement('div', {
+                key: 'all',
+                style: {
+                  display: 'flex',
+                  alignItems: 'center',
+                  padding: '4px 0',
+                  cursor: 'pointer',
+                  marginBottom: '4px',
+                  borderBottom: '1px solid #e5e7eb'
+                },
+                onClick: () => setFilterAssignedTo([])
+              }, [
+                React.createElement('input', {
+                  type: 'checkbox',
+                  checked: filterAssignedTo.length === 0,
+                  onChange: () => {},
+                  style: { marginRight: '8px', cursor: 'pointer' },
+                  key: 'checkbox'
+                }),
+                React.createElement('span', { key: 'text' }, 'Tất cả')
+              ]),
+              // User options (filtered by search)
+              ...allUsers
+                .filter(user =>
+                  user.name?.toLowerCase().includes(filterAssignedToSearch.toLowerCase()) ||
+                  user.email?.toLowerCase().includes(filterAssignedToSearch.toLowerCase())
+                )
+                .map((user, idx) => {
+                  const isSelected = filterAssignedTo.includes(user.email);
+                  return React.createElement('div', {
+                    key: idx,
+                    style: {
+                      display: 'flex',
+                      alignItems: 'center',
+                      padding: '4px 0',
+                      cursor: 'pointer'
+                    },
+                    onClick: () => {
+                      if (isSelected) {
+                        setFilterAssignedTo(prev => prev.filter(e => e !== user.email));
+                      } else {
+                        setFilterAssignedTo(prev => [...prev, user.email]);
+                      }
+                    }
+                  }, [
+                    React.createElement('input', {
+                      type: 'checkbox',
+                      checked: isSelected,
+                      onChange: () => {},
+                      style: { marginRight: '8px', cursor: 'pointer' },
+                      key: 'checkbox'
+                    }),
+                    React.createElement('span', { key: 'text' }, user.name || user.email.split('@')[0])
+                  ]);
+                })
+            ])
+          ]),
+          
+          // Priority
+          React.createElement('div', { key: 'priority' }, [
+            React.createElement('label', { 
+              style: { display: 'block', fontSize: '12px', fontWeight: 600, marginBottom: '5px', color: '#374151' },
+              key: 'label'
+            }, 'Ưu tiên'),
+            React.createElement('select', {
+              value: filterPriority,
+              onChange: (e) => setFilterPriority(e.target.value),
+              style: {
+                width: '100%',
+                padding: '8px 10px',
+                border: '1px solid #d1d5db',
+                borderRadius: '6px',
+                fontSize: '14px',
+                boxSizing: 'border-box'
+              },
+              key: 'input'
+            }, [
+              React.createElement('option', { value: '', key: 'all' }, 'Tất cả'),
+              React.createElement('option', { value: 'high', key: 'high' }, 'Cao'),
+              React.createElement('option', { value: 'medium', key: 'med' }, 'Trung bình'),
+              React.createElement('option', { value: 'low', key: 'low' }, 'Thấp')
+            ])
+          ]),
+          
+          // Status
+          React.createElement('div', { key: 'status' }, [
+            React.createElement('label', { 
+              style: { display: 'block', fontSize: '12px', fontWeight: 600, marginBottom: '5px', color: '#374151' },
+              key: 'label'
+            }, 'Trạng thái'),
+            React.createElement('select', {
+              value: filterStatus,
+              onChange: (e) => setFilterStatus(e.target.value),
+              style: {
+                width: '100%',
+                padding: '8px 10px',
+                border: '1px solid #d1d5db',
+                borderRadius: '6px',
+                fontSize: '14px',
+                boxSizing: 'border-box'
+              },
+              key: 'input'
+            }, [
+              React.createElement('option', { value: '', key: 'all' }, 'Tất cả'),
+              React.createElement('option', { value: 'pending', key: 'pend' }, 'Chưa xong'),
+              React.createElement('option', { value: 'completed', key: 'done' }, 'Hoàn thành')
+            ])
+          ])
+        ]),
+        
+        // Reset Button
+        React.createElement('button', {
+          onClick: handleResetFilters,
+          style: {
+            padding: '8px 16px',
+            background: '#6b7280',
+            color: 'white',
+            border: 'none',
+            borderRadius: '6px',
+            cursor: 'pointer',
+            fontWeight: 600,
+            fontSize: '13px'
+          },
+          key: 'reset'
+        }, '🔄 Reset filter'),
+        
+        // Filter Info
+        React.createElement('div', { 
+          style: { 
+            marginTop: '10px', 
+            padding: '8px 12px', 
+            background: '#f3f4f6', 
+            borderRadius: '6px',
+            fontSize: '13px',
+            color: '#374151'
+          },
+          key: 'info'
+        }, `Đang hiển thị: ${filteredTasks.length} / ${tasks.length} task`)
+      ])
+    ]),
     
     // Stats Cards
     React.createElement('div', { className: 'tg-stats', key: 'stats' }, [
@@ -620,6 +1156,7 @@ export default function TaskGrid() {
         React.createElement('tr', {}, [
           React.createElement('th', { key: 'id' }, 'ID'),
           React.createElement('th', { key: 'title' }, 'Tiêu đề'),
+          React.createElement('th', { key: 'creator' }, '👤 Người tạo'),
           React.createElement('th', { key: 'due' }, 'Hạn'),
           React.createElement('th', { key: 'assign' }, '👥 Giao cho'),
           React.createElement('th', { key: 'recur' }, '🔁 Lặp lại'),
@@ -630,7 +1167,7 @@ export default function TaskGrid() {
         ])
       ),
       React.createElement('tbody', { key: 'tbody' },
-        tasks.map((task, idx) => {
+        filteredTasks.map((task, idx) => {
           const priorityColor = priorityColors[task.priority] || priorityColors.medium;
           
           // Parse recurrence display
@@ -655,12 +1192,19 @@ export default function TaskGrid() {
           return React.createElement('tr', { key: idx }, [
             React.createElement('td', { key: 'id' }, task.id),
             React.createElement('td', { key: 'title', style: { fontWeight: 500 } }, task.title),
+            React.createElement('td', { key: 'creator', style: { fontSize: '12px' } }, 
+              task.assigned_by_name || (task.assigned_by ? task.assigned_by.split('@')[0] : '-')
+            ),
             React.createElement('td', { key: 'due' }, task.due_date || '-'),
             React.createElement('td', { key: 'assign', style: { fontSize: '12px' } }, 
               task.assigned_to 
                 ? task.assigned_to.split(',').map(email => {
                     const user = allUsers.find(u => u.email === email.trim());
-                    return user ? user.name : email.split('@')[0];
+                    const userName = user ? user.name : email.split('@')[0];
+                    const ackStatus = (task.acknowledgments || []).find(a => a.user_email === email.trim());
+                    const isAcknowledged = ackStatus && ackStatus.acknowledged;
+                    
+                    return userName + (isAcknowledged ? ' ✅' : '');
                   }).join(', ')
                 : '-'
             ),
@@ -688,12 +1232,31 @@ export default function TaskGrid() {
                   onClick: (e) => openEditModal(task, e),
                   key: 'edit'
                 }, '✏️ Sửa'),
-                !task.is_completed && React.createElement('button', {
-                  className: 'tg-btn tg-btn-complete',
-                  onClick: (e) => handleComplete(task, e),
-                  key: 'complete',
-                  style: { background: '#10b981', color: 'white', display: 'flex', alignItems: 'center', gap: '4px' }
-                }, [React.createElement('span', { key: 'icon', style: { filter: 'brightness(0) invert(1)' } }, '✓'), 'Hoàn thành']),
+                !task.is_completed && (() => {
+                  // Kiểm tra xem user hiện tại đã xác nhận chưa
+                  const currentUserEmail = task.user_email || 'default@local';
+                  const ackStatus = (task.acknowledgments || []).find(a => a.user_email === currentUserEmail);
+                  const isAcknowledged = ackStatus && ackStatus.acknowledged;
+                  
+                  // Nếu task được giao cho user hiện tại và chưa xác nhận
+                  if (task.assigned_to && task.assigned_to.includes(currentUserEmail) && !isAcknowledged) {
+                    // Hiển nút Xác nhận (màu cam)
+                    return React.createElement('button', {
+                      className: 'tg-btn tg-btn-acknowledge',
+                      onClick: (e) => handleAcknowledge(task, e),
+                      key: 'acknowledge',
+                      style: { background: '#f59e0b', color: 'white', display: 'flex', alignItems: 'center', gap: '4px' }
+                    }, [React.createElement('span', { key: 'icon' }, '👍'), 'Xác nhận']);
+                  } else {
+                    // Hiển nút Hoàn thành (màu xanh)
+                    return React.createElement('button', {
+                      className: 'tg-btn tg-btn-complete',
+                      onClick: (e) => handleComplete(task, e),
+                      key: 'complete',
+                      style: { background: '#10b981', color: 'white', display: 'flex', alignItems: 'center', gap: '4px' }
+                    }, [React.createElement('span', { key: 'icon', style: { filter: 'brightness(0) invert(1)' } }, '✓'), 'Hoàn thành']);
+                  }
+                })(),
                 React.createElement('button', {
                   className: 'tg-btn tg-btn-delete',
                   onClick: (e) => handleDelete(task, e),
@@ -720,7 +1283,8 @@ export default function TaskGrid() {
         React.createElement('div', { className: 'tg-modal-title', key: 'title' }, 
           `✏️ Sửa công việc #${editModal.id}`
         ),
-        React.createElement('form', { onSubmit: handleEditSubmit, key: 'form' }, [
+        React.createElement('div', { className: 'tg-modal-body', key: 'body' },
+          React.createElement('form', { onSubmit: handleEditSubmit, id: 'edit-task-form', key: 'form' }, [
           // Row 1: Title + Due Date
           React.createElement('div', { className: 'tg-form-row', key: 'row1' }, [
             React.createElement('div', { className: 'tg-form-group', key: 'title' }, [
@@ -830,11 +1394,16 @@ export default function TaskGrid() {
               React.createElement('div', { className: 'tg-selected-users', key: 'selected' },
                 editForm.assigned_to.map(email => {
                   const user = allUsers.find(u => u.email === email);
+                  const ackStatus = (editForm.acknowledgments || []).find(a => a.user_email === email);
+                  const isAcknowledged = ackStatus && ackStatus.acknowledged;
+                  
                   return React.createElement('span', { 
                     className: 'tg-user-tag', 
-                    key: email 
+                    key: email,
+                    style: isAcknowledged ? {backgroundColor: '#10b981'} : {}
                   }, [
                     React.createElement('span', { key: 'name' }, user ? user.name : email),
+                    isAcknowledged && React.createElement('span', { key: 'check', style: {marginLeft: '4px'} }, '✅'),
                     React.createElement('span', {
                       className: 'tg-user-tag-remove',
                       onClick: (e) => {
@@ -966,20 +1535,24 @@ export default function TaskGrid() {
             ])
           ]),
           
+          ])
+        ),
+        React.createElement('div', { className: 'tg-modal-footer', key: 'footer' },
           React.createElement('div', { className: 'tg-form-actions', key: 'actions' }, [
-            React.createElement('button', {
-              type: 'submit',
-              className: 'tg-btn-save',
-              key: 'save'
-            }, '💾 Lưu'),
             React.createElement('button', {
               type: 'button',
               className: 'tg-btn-cancel',
               onClick: () => setEditModal(null),
               key: 'cancel'
-            }, '❌ Hủy')
+            }, '❌ Hủy'),
+            React.createElement('button', {
+              type: 'submit',
+              form: 'edit-task-form',
+              className: 'tg-btn-save',
+              key: 'save'
+            }, '💾 Lưu')
           ])
-        ])
+        )
       ])
     )
   ]);

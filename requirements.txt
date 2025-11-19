@@ -31,6 +31,9 @@ SQLAlchemy
 python-dateutil
 pytz
 
+# Firebase Admin SDK (for notifications)
+firebase-admin
+
 # Utilities
 python-dotenv
 requests
@@ -38,5 +41,6 @@ unidecode
 beautifulsoup4
 openai
 
+# Fixed versions
 pydantic==2.8.2
 pydantic-core==2.20.1

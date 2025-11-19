@@ -241,25 +241,17 @@ const lastToast = { hash: null, ts: 0 };
 function fireIfReminder(fullText) {
   if (!fullText) return;
 
-  // DEBUG: Log ALL text để debug
-  LOG("🔍 Checking text:", fullText.substring(0, 200));
-
-  // Chỉ bắn khi có "đến giờ" hoặc "⏰"
-  const tnorm = (fullText || "").toLowerCase().replace(/\s+/g, " ").trim();
-  LOG("🔍 Normalized:", tnorm.substring(0, 150));
-  
-  // Check có "đến giờ", "đến hạn" HOẶC có emoji ⏰
-  const hasPattern = /đến\s*(giờ|hạn)/.test(tnorm);  // Match cả "đến giờ" và "đến hạn"
+  // CHỈ BẮN KHI: Có text "ĐÃ ĐẾN GIỜ" hoặc emoji ⏰
+  // KHÔNG bắn cho bất kỳ text nào khác (kể cả có từ "công việc", "task", etc.)
+  const hasReminderText = /đã\s*đến\s*(giờ|hạn)/i.test(fullText);
   const hasEmoji = fullText.includes("⏰");
-  const hasTask = tnorm.includes("công việc") || tnorm.includes("cong viec");
-  LOG("🔍 Regex test:", hasPattern, "| Emoji test:", hasEmoji, "| Task:", hasTask);
   
-  if (!hasPattern && !hasEmoji && !hasTask) {
-    LOG("❌ Not a reminder/task, skipping");
-    return;
+  if (!hasReminderText && !hasEmoji) {
+    return; // Không log để tránh spam console
   }
   
   LOG("✅ IS A REMINDER! Processing...");
+  LOG("🔍 Text:", fullText.substring(0, 200));
 
   // 1) Lấy task sau “ĐÃ ĐẾN GIỜ:”
   const mTask = /đ[ãa]\s*đến\s*giờ[:：]?\s*\**\s*([^\n]+)/i.exec(fullText);
@@ -291,7 +283,12 @@ function fireIfReminder(fullText) {
   // === 6) Quan sát message mới + quét ban đầu ============================
   function scanExisting() {
     // CHỈ quét trong message container, KHÔNG quét modal/dialog
-    const messageContainer = document.querySelector('[data-cy="messages-container"]');
+    // Thử nhiều selectors khác nhau
+    const messageContainer = document.querySelector('[data-cy="messages-container"]') 
+                           || document.querySelector('.step') 
+                           || document.querySelector('#messages')
+                           || document.querySelector('main');
+    
     if (!messageContainer) {
       LOG("⚠️ Message container not found yet");
       return;
@@ -311,7 +308,11 @@ function fireIfReminder(fullText) {
 
   function setupObserver() {
     // CHỈ observe message container, KHÔNG observe modal/dialog
-    const root = document.querySelector('[data-cy="messages-container"]');
+    // Thử nhiều selectors khác nhau để tương thích với nhiều phiên bản Chainlit
+    const root = document.querySelector('[data-cy="messages-container"]')
+              || document.querySelector('.step')
+              || document.querySelector('#messages')
+              || document.querySelector('main');
     
     if (!root) {
       LOG("⚠️ Message container not found, retrying in 1s...");
@@ -344,11 +345,30 @@ function fireIfReminder(fullText) {
   }
 
   // === 7) Boot ============================================================
-  (async () => {
-    LOG("permission:", await ensurePermission());
-    await initFirebase(); // Initialize FCM
+  function initNotifications() {
+    LOG("Initializing notifications...");
     scanExisting();
     setupObserver();
     LOG("ready");
-  })();
+  }
+  
+  // Đợi DOM loaded và Chainlit app ready
+  if (document.readyState === 'loading') {
+    document.addEventListener('DOMContentLoaded', async () => {
+      LOG("DOM loaded, waiting 2s for Chainlit to initialize...");
+      setTimeout(async () => {
+        LOG("permission:", await ensurePermission());
+        await initFirebase(); // Initialize FCM
+        initNotifications();
+      }, 2000); // Đợi 2s để Chainlit render xong
+    });
+  } else {
+    // DOM đã loaded
+    LOG("DOM already loaded, waiting 2s for Chainlit to initialize...");
+    setTimeout(async () => {
+      LOG("permission:", await ensurePermission());
+      await initFirebase(); // Initialize FCM
+      initNotifications();
+    }, 2000); // Đợi 2s để Chainlit render xong
+  }
 })();
