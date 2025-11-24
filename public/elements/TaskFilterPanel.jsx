@@ -5,41 +5,62 @@ export default function TaskFilterPanel() {
   const allUsers = Array.isArray(data.users) ? data.users : [];
   const preselectedUsers = Array.isArray(data.preselectedUsers) ? data.preselectedUsers : [];
   const onFilterChange = data.onFilterChange || (() => {});
+  const context = data.context || "filter"; // "task" = creating task, "filter" = viewing tasks
   
   // State
   const [selectedUsers, setSelectedUsers] = React.useState(preselectedUsers);
   const [userSearchQuery, setUserSearchQuery] = React.useState('');
   const [hasAutoApplied, setHasAutoApplied] = React.useState(false);
 
-  // Auto-apply filter when component mounts with preselected users
-  React.useEffect(() => {
-    if (preselectedUsers.length > 0 && !hasAutoApplied) {
-      setHasAutoApplied(true);
-      // Auto fetch and apply filter for preselected users
-      fetch('http://localhost:8001/api/filter-user-tasks', {
+  const dispatchTaskEvent = React.useCallback((eventName, detail) => {
+    if (typeof window === 'undefined') return;
+    setTimeout(() => {
+      window.dispatchEvent(detail ? new CustomEvent(eventName, { detail }) : new CustomEvent(eventName));
+    }, 0);
+  }, []);
+
+  const applyFilterForUsers = React.useCallback(async (usersToApply) => {
+    if (!Array.isArray(usersToApply) || usersToApply.length === 0) {
+      dispatchTaskEvent('taskFilterReset');
+      return;
+    }
+
+    try {
+      const response = await fetch('http://localhost:8001/api/filter-user-tasks', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
-          selected_emails: preselectedUsers.map(u => u.email),
+          selected_emails: usersToApply.map(u => u.email),
           current_user_email: currentUserEmail
         })
-      })
-      .then(response => response.json())
-      .then(result => {
+      });
+
+      if (response.ok) {
+        const result = await response.json();
         if (result.success) {
-          window.dispatchEvent(new CustomEvent('taskFilterApplied', {
-            detail: {
-              tasks: result.tasks,
-              selectedUsers: preselectedUsers,
-              assignedTo: preselectedUsers.map(u => u.email).join(', '),
-              assignedToName: preselectedUsers.map(u => u.name || u.email.split('@')[0]).join(', ')
-            }
-          }));
+          dispatchTaskEvent('taskFilterApplied', {
+            tasks: result.tasks,
+            selectedUsers: usersToApply,
+            assignedTo: usersToApply.map(u => u.email).join(', '),
+            assignedToName: usersToApply.map(u => u.name || u.email.split('@')[0]).join(', ')
+          });
         }
-      })
-      .catch(err => console.error('[TaskFilterPanel] Auto-apply error:', err));
+      }
+    } catch (err) {
+      console.error('[TaskFilterPanel] Error:', err);
     }
-  }, [preselectedUsers, hasAutoApplied, currentUserEmail]);
+  }, [currentUserEmail, dispatchTaskEvent]);
+
+  // Auto-apply filter when component mounts with preselected users
+  React.useEffect(() => {
+    if (preselectedUsers.length === 1 && !hasAutoApplied) {
+      setSelectedUsers(preselectedUsers);
+      setHasAutoApplied(true);
+      applyFilterForUsers(preselectedUsers);
+    } else if (preselectedUsers.length !== 1 && hasAutoApplied) {
+      setHasAutoApplied(false);
+    }
+  }, [preselectedUsers, hasAutoApplied, applyFilterForUsers]);
 
   // Filter users by search
   const filteredUsers = allUsers.filter(user => {
@@ -50,7 +71,7 @@ export default function TaskFilterPanel() {
     return name.includes(query) || email.includes(query);
   });
 
-  // Handle user toggle - Auto apply filter immediately
+  // Handle user toggle
   const handleUserToggle = async (user) => {
     const isSelected = selectedUsers.some(u => u.email === user.email);
     let newSelected;
@@ -63,39 +84,42 @@ export default function TaskFilterPanel() {
     
     setSelectedUsers(newSelected);
     
-    // Auto apply filter immediately when users are selected
-    if (newSelected.length > 0) {
-      // Fetch filtered tasks from API
-      try {
-        const response = await fetch('http://localhost:8001/api/filter-user-tasks', {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({
-            selected_emails: newSelected.map(u => u.email),
-            current_user_email: currentUserEmail
-          })
-        });
-        
-        if (response.ok) {
-          const result = await response.json();
-          if (result.success) {
-            // Send message to TaskGrid via event
-            window.dispatchEvent(new CustomEvent('taskFilterApplied', {
-              detail: {
-                tasks: result.tasks,
-                selectedUsers: newSelected,
-                assignedTo: newSelected.map(u => u.email).join(', '),
-                assignedToName: newSelected.map(u => u.name || u.email.split('@')[0]).join(', ')
-              }
-            }));
+    // Auto-apply only in "filter" context (viewing tasks)
+    if (context === "filter") {
+      applyFilterForUsers(newSelected);
+    }
+  };
+
+  // Handle confirm button (for "task" context - creating task)
+  const handleConfirm = () => {
+    if (selectedUsers.length === 0) {
+      alert('⚠️ Vui lòng chọn ít nhất 1 người');
+      return;
+    }
+
+    // For single user: find and trigger the action button
+    if (selectedUsers.length === 1) {
+      const selectedEmail = selectedUsers[0].email;
+      const selectedName = selectedUsers[0].name || selectedEmail.split('@')[0];
+      
+      // Try to find the action button by label text
+      setTimeout(() => {
+        const allButtons = document.querySelectorAll('button');
+        for (const btn of allButtons) {
+          const btnText = btn.textContent || '';
+          // Match button with "✓ [Name]" format
+          if (btnText.includes('✓') && btnText.includes(selectedName)) {
+            console.log('[TaskFilterPanel] Found and clicking action button for:', selectedName);
+            btn.click();
+            return;
           }
         }
-      } catch (err) {
-        console.error('[TaskFilterPanel] Error:', err);
-      }
-    } else if (newSelected.length === 0) {
-      // Reset filter when no user selected
-      window.dispatchEvent(new CustomEvent('taskFilterReset'));
+        // Fallback: show message
+        console.warn('[TaskFilterPanel] Could not find action button, showing alert');
+        alert(`⚠️ Vui lòng click nút "✓ ${selectedName}" bên dưới để xác nhận.`);
+      }, 100);
+    } else {
+      alert('ℹ️ Hiện tại chỉ hỗ trợ chọn 1 người. Vui lòng bỏ chọn các người khác.');
     }
   };
 
@@ -149,7 +173,9 @@ export default function TaskFilterPanel() {
       .tfp-btn-secondary:hover { background: #4b5563; }
     `),
     
-    React.createElement('h2', { className: 'tfp-title', key: 'title' }, '🔍 Chọn người dùng để xem công việc'),
+    React.createElement('h2', { className: 'tfp-title', key: 'title' }, 
+      context === 'task' ? '👥 Chọn người nhận công việc' : '🔍 Chọn người dùng để xem công việc'
+    ),
     
     // Selected count badge
     selectedUsers.length > 0 && React.createElement('div', {
@@ -209,6 +235,20 @@ export default function TaskFilterPanel() {
               ])
             ])
           )
-    )
+    ),
+    
+    // Confirm button (only show in "task" context)
+    context === 'task' && React.createElement('div', {
+      key: 'confirm-button-container',
+      style: { marginTop: '15px', display: 'flex', justifyContent: 'flex-end', gap: '10px' }
+    }, [
+      React.createElement('button', {
+        key: 'confirm-btn',
+        className: 'tfp-btn tfp-btn-primary',
+        onClick: handleConfirm,
+        disabled: selectedUsers.length === 0,
+        style: { minWidth: '150px' }
+      }, `✅ Xác nhận (${selectedUsers.length} người)`)
+    ])
   ]);
 }

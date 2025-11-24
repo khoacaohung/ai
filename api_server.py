@@ -1,1338 +1,835 @@
 # api_server.py
-# Mini HTTP API Server để xử lý DELETE/EDIT từ CustomElements
-# Chạy song song với Chainlit trên port config từ .env
+# Backend FastAPI - Xử lý toàn bộ logic AI, Tools, RAG, Memory
+# Refactored from app.py for Client-Server architecture
 
-from flask import Flask, request, jsonify
-from flask_cors import CORS
+# Fix Windows console encoding BEFORE any imports
+import sys
 import os
-import sqlite3
-import logging
-from datetime import datetime, timedelta
-from apscheduler.schedulers.background import BackgroundScheduler
-from apscheduler.triggers.cron import CronTrigger
-from apscheduler.triggers.interval import IntervalTrigger
-from apscheduler.triggers.date import DateTrigger
-import pytz
-from dotenv import load_dotenv
 
-# Load environment variables
+# Set UTF-8 encoding for Windows console
+if sys.platform == 'win32':
+    # Set environment variable for current process and child processes
+    os.environ['PYTHONIOENCODING'] = 'utf-8'
+    
+    # Try to set console code page to UTF-8
+    try:
+        import ctypes
+        kernel32 = ctypes.windll.kernel32
+        kernel32.SetConsoleCP(65001)
+        kernel32.SetConsoleOutputCP(65001)
+    except:
+        pass
+    
+    # Override print to handle encoding errors gracefully
+    _original_print = print
+    def safe_print(*args, **kwargs):
+        try:
+            _original_print(*args, **kwargs)
+        except (UnicodeEncodeError, UnicodeDecodeError):
+            # Fallback: encode as ASCII, ignoring errors
+            safe_args = []
+            for arg in args:
+                if isinstance(arg, str):
+                    safe_args.append(arg.encode('ascii', errors='ignore').decode('ascii'))
+                else:
+                    safe_args.append(str(arg))
+            _original_print(*safe_args, **kwargs)
+    
+    # Monkey-patch the built-in print
+    import builtins
+    builtins.print = safe_print
+
+import os
+import re
+import json
+import uuid
+import base64
+import asyncio
+import logging
+import traceback
+from datetime import datetime, timedelta
+from typing import List, Dict, Any, Optional, Union
+from collections import defaultdict
+from contextlib import asynccontextmanager
+
+# FastAPI imports
+from fastapi import FastAPI, HTTPException, Request
+from fastapi.responses import StreamingResponse, JSONResponse
+from fastapi.middleware.cors import CORSMiddleware
+from pydantic import BaseModel, Field
+
+# LangChain imports
+from langchain_openai import ChatOpenAI
+from langchain_core.prompts import ChatPromptTemplate, MessagesPlaceholder, PromptTemplate
+from langchain_core.messages import HumanMessage, AIMessage, SystemMessage
+from langchain_core.output_parsers import StrOutputParser
+from langchain_text_splitters import RecursiveCharacterTextSplitter
+from langchain_postgres.vectorstores import PGVector
+from langchain.agents import AgentExecutor, create_openai_tools_agent
+from langchain.tools import tool
+from langchain.chains import create_retrieval_chain
+from langchain.chains.combine_documents import create_stuff_documents_chain
+
+# Other imports
+import pandas as pd
+import docx
+import pypdf
+import unidecode
+import pytz
+import requests
+from dotenv import load_dotenv
+from apscheduler.schedulers.asyncio import AsyncIOScheduler
+from apscheduler.jobstores.sqlalchemy import SQLAlchemyJobStore
+
+# Local imports
+from embedding_provider import get_embeddings
+from postgres_utils import get_postgres_connection_string, init_connection_pool, test_connection
+import note_manager
+import file_manager
+import reminder_manager as rm
+import task_manager as tm
+
+# Helper function (copied from core_logic to avoid dependency)
+def decode_utf8_safe(data):
+    """Safely decode UTF-8 data"""
+    if isinstance(data, list):
+        return [decode_utf8_safe(item) for item in data]
+    elif isinstance(data, dict):
+        return {k: decode_utf8_safe(v) for k, v in data.items()}
+    elif isinstance(data, bytes):
+        return data.decode('utf-8', errors='ignore')
+    elif isinstance(data, str):
+        return data
+    else:
+        return data
+
+# =========================================================
+# CONFIGURATION & ENVIRONMENT
+# =========================================================
 load_dotenv()
 
-app = Flask(__name__)
-CORS(app)  # Cho phép CORS để CustomElement có thể gọi
+# Logging
+logging.basicConfig(level=logging.INFO)
+logger = logging.getLogger(__name__)
 
-# Port configuration from .env
-API_SERVER_PORT = int(os.getenv("API_SERVER_PORT", "8001"))
+# OpenAI Configuration
+OPENAI_API_KEY = os.getenv("OPENAI_API_KEY", "")
+if not OPENAI_API_KEY:
+    raise ValueError("❌ OPENAI_API_KEY not found in environment!")
 
-# APScheduler instance
-SCHEDULER = None
+# Directory paths
+BASE_DIR = os.path.dirname(os.path.abspath(__file__))
+USER_DATA_ROOT = os.path.join(BASE_DIR, "user_data")
+PUBLIC_DIR = os.path.join(BASE_DIR, "public")
+PUBLIC_FILES_DIR = os.path.join(PUBLIC_DIR, "files")
+USER_SESSIONS_ROOT = os.path.join(USER_DATA_ROOT, "sessions")
+USER_FACT_DICTS_ROOT = os.path.join(USER_DATA_ROOT, "fact_dictionaries")
+SHARED_VECTOR_DB_DIR = os.path.join(USER_DATA_ROOT, "shared_vector_db")
+
+# Create directories
+for directory in [USER_DATA_ROOT, PUBLIC_DIR, PUBLIC_FILES_DIR, USER_SESSIONS_ROOT, USER_FACT_DICTS_ROOT, SHARED_VECTOR_DB_DIR]:
+    os.makedirs(directory, exist_ok=True)
+
+# API URLs
+SEARCH_API_URL = "https://ocrm.oshima.vn/api/method/searchlistproductnew"
+DETAIL_API_URL = "https://ocrm.oshima.vn/api/method/getproductdetail"
+GETUSER_API_URL = os.getenv("GETUSER_API_URL", "https://ocrm.oshima.vn/api/method/getuserocrm")
+CHART_API_URL = "https://ocrm.oshima.vn/api/method/salesperson"
+
+# Timezone
 VN_TZ = pytz.timezone("Asia/Ho_Chi_Minh")
 
-def init_scheduler():
-    """Khởi tạo scheduler nếu chưa có"""
-    global SCHEDULER
-    if SCHEDULER is None:
-        SCHEDULER = BackgroundScheduler(timezone=VN_TZ)
-        SCHEDULER.start()
-        print("✅ [API] Scheduler started")
+# Vector DB Configuration
+_PGVECTOR_COLLECTION_NAME = "shared_memory"
+_SHARED_VECTORSTORE = None
 
-# Cấu hình (phải giống app.py)
-BASE_DIR = os.path.dirname(os.path.abspath(__file__))
-PUBLIC_FILES_DIR = os.path.join(BASE_DIR, "public", "files")
+# Global session storage (per user)
+USER_SESSIONS: Dict[str, Dict[str, Any]] = {}
+USER_CHAT_HISTORIES: Dict[str, List[Dict[str, str]]] = {}
 
-def get_vectorstore_connection():
-    """Kết nối tới ChromaDB (SQLite backend)"""
-    # Sửa đường dẫn này cho đúng với cấu trúc của bạn
-    db_path = os.path.join(BASE_DIR, "user_data", "shared_vector_db", "chroma.sqlite3")
-    return sqlite3.connect(db_path)
+# =========================================================
+# GLOBAL INITIALIZATION
+# =========================================================
 
-def send_assignment_notification(task_id, task_title, task_description, assigned_emails, assigned_by_email):
+# Initialize embeddings
+logger.info("🔧 Initializing embeddings...")
+embeddings = get_embeddings()
+logger.info("✅ Embeddings ready")
+
+# Initialize LLM
+logger.info("🔧 Initializing OpenAI LLM...")
+llm_logic = ChatOpenAI(
+    model="gpt-4-1106-preview", 
+    temperature=0, 
+    api_key=OPENAI_API_KEY,
+    streaming=True  # Enable streaming
+)
+llm_vision = ChatOpenAI(
+    model="gpt-4-vision-preview", 
+    temperature=0, 
+    api_key=OPENAI_API_KEY
+)
+logger.info("✅ OpenAI LLM ready")
+
+# =========================================================
+# PYDANTIC MODELS
+# =========================================================
+
+class ChatMessage(BaseModel):
+    """Single chat message"""
+    role: str = Field(..., description="Role: 'user' or 'assistant'")
+    content: str = Field(..., description="Message content")
+
+class ChatRequest(BaseModel):
+    """Request body for /chat endpoint"""
+    message: str = Field(..., description="User message")
+    session_id: str = Field(..., description="Unique session ID")
+    user_email: str = Field(..., description="User email for authentication")
+    stream: bool = Field(default=True, description="Enable streaming response")
+    history: Optional[List[ChatMessage]] = Field(default=[], description="Chat history")
+    mode: str = Field(default="AGENT", description="Mode: AGENT or SELL")
+
+class ChatResponse(BaseModel):
+    """Response for non-streaming mode"""
+    response: str = Field(..., description="AI response")
+    session_id: str = Field(..., description="Session ID")
+    intermediate_steps: Optional[List[Dict]] = Field(default=None, description="Tool execution steps")
+
+# =========================================================
+# SESSION MANAGEMENT
+# =========================================================
+
+def get_or_create_session(user_email: str, session_id: str) -> Dict[str, Any]:
+    """Get or create user session"""
+    session_key = f"{user_email}:{session_id}"
+    
+    if session_key not in USER_SESSIONS:
+        logger.info(f"📦 Creating new session: {session_key}")
+        USER_SESSIONS[session_key] = {
+            "user_email": user_email,
+            "session_id": session_id,
+            "created_at": datetime.now(VN_TZ).isoformat(),
+            "vectorstore": None,
+            "retriever": None,
+            "agent_executor": None,
+            "fact_map": {}
+        }
+        USER_CHAT_HISTORIES[session_key] = []
+    
+    return USER_SESSIONS[session_key]
+
+def get_chat_history(user_email: str, session_id: str) -> List[Dict[str, str]]:
+    """Get chat history for session"""
+    session_key = f"{user_email}:{session_id}"
+    return USER_CHAT_HISTORIES.get(session_key, [])
+
+def add_to_chat_history(user_email: str, session_id: str, role: str, content: str):
+    """Add message to chat history"""
+    session_key = f"{user_email}:{session_id}"
+    if session_key not in USER_CHAT_HISTORIES:
+        USER_CHAT_HISTORIES[session_key] = []
+    
+    USER_CHAT_HISTORIES[session_key].append({
+        "role": role,
+        "content": content,
+        "timestamp": datetime.now(VN_TZ).isoformat()
+    })
+
+# =========================================================
+# VECTOR STORE INITIALIZATION
+# =========================================================
+
+async def initialize_vectorstore():
+    """Initialize shared PostgreSQL vector store"""
+    global _SHARED_VECTORSTORE
+    
+    if _SHARED_VECTORSTORE is None:
+        logger.info("🔧 Initializing PostgreSQL VectorStore (pgvector)...")
+        try:
+            connection_string = get_postgres_connection_string()
+            _SHARED_VECTORSTORE = PGVector(
+                connection=connection_string,
+                embeddings=embeddings,
+                collection_name=_PGVECTOR_COLLECTION_NAME,
+                use_jsonb=True,
+                pre_delete_collection=False,
+            )
+            logger.info("✅ PostgreSQL VectorStore ready (pgvector extension enabled)")
+        except Exception as e:
+            logger.error(f"❌ Failed to initialize VectorStore: {e}")
+            raise
+    
+    return _SHARED_VECTORSTORE
+
+# =========================================================
+# TOOLS DEFINITION
+# =========================================================
+
+@tool
+def luu_thong_tin(user_note: str) -> str:
     """
-    Gửi notification cho users được giao task VÀ tạo yêu cầu xác nhận
+    Lưu thông tin/ghi chú của người dùng vào bộ nhớ dài hạn.
     
     Args:
-        task_id: ID của task
-        task_title: Tiêu đề task
-        task_description: Mô tả task
-        assigned_emails: List email của users được giao (comma-separated string hoặc list)
-        assigned_by_email: Email người giao task
-    """
-    if not assigned_emails:
-        return
+        user_note: Nội dung ghi chú cần lưu
     
+    Returns:
+        Kết quả lưu thông tin
+    """
     try:
-        # Parse assigned_emails
-        if isinstance(assigned_emails, str):
-            emails = [e.strip() for e in assigned_emails.split(',') if e.strip()]
+        # Get session context from global state (will be set during agent execution)
+        session_context = asyncio.current_task().get_name().split("::")
+        if len(session_context) >= 2:
+            user_email = session_context[0]
+            session_id = session_context[1]
         else:
-            emails = assigned_emails
+            return "❌ Lỗi: Không tìm thấy thông tin session"
         
-        if not emails:
-            return
+        # Get vectorstore
+        session = get_or_create_session(user_email, session_id)
+        vectorstore = session.get("vectorstore")
         
-        conn = sqlite3.connect(os.path.join(BASE_DIR, "user_data", "users.sqlite"))
-        cursor = conn.cursor()
+        if not vectorstore:
+            return "❌ Lỗi: VectorStore chưa được khởi tạo"
         
-        # Tạo bảng notification_queue nếu chưa có
-        cursor.execute("""
-            CREATE TABLE IF NOT EXISTS notification_queue (
-                id INTEGER PRIMARY KEY AUTOINCREMENT,
-                user_email TEXT NOT NULL,
-                task_id INTEGER NOT NULL,
-                task_title TEXT NOT NULL,
-                task_description TEXT,
-                notification_type TEXT NOT NULL,
-                created_at DATETIME DEFAULT CURRENT_TIMESTAMP,
-                sent INTEGER DEFAULT 0
-            )
-        """)
+        # Save to vector DB
+        metadata = {
+            "user_email": user_email,
+            "type": "note",
+            "timestamp": datetime.now(VN_TZ).isoformat(),
+            "source": "user_input"
+        }
         
-        # Insert notification cho từng user được giao
-        import task_manager as tm
-        for email in emails:
-            if email != assigned_by_email:  # Không gửi cho chính người giao
-                # Queue notification
-                cursor.execute("""
-                    INSERT INTO notification_queue (user_email, task_id, task_title, task_description, notification_type)
-                    VALUES (?, ?, ?, ?, 'ASSIGNED')
-                """, (email, task_id, task_title, task_description or '', ))
-                print(f"📬 [Notification] Đã queue notification ASSIGNED cho {email} (task #{task_id})")
-                
-                # Create acknowledgment request
-                tm.create_acknowledgment_request(task_id, email)
-                print(f"✅ [Acknowledgment] Đã tạo yêu cầu xác nhận cho {email} (task #{task_id})")
+        doc_id = str(uuid.uuid4())
+        vectorstore.add_texts(
+            texts=[user_note],
+            metadatas=[metadata],
+            ids=[doc_id]
+        )
         
-        conn.commit()
-        conn.close()
+        logger.info(f"✅ Saved note for {user_email}: {user_note[:50]}...")
+        return f"✅ Đã lưu thông tin vào bộ nhớ (ID: {doc_id})"
         
     except Exception as e:
-        print(f"⚠️ [Notification] Lỗi khi gửi assignment notification: {e}")
-        import traceback
-        traceback.print_exc()
+        logger.error(f"❌ Error in luu_thong_tin: {e}")
+        return f"❌ Lỗi khi lưu thông tin: {str(e)}"
 
-def parse_rrule_to_trigger(rrule_str, start_time):
+@tool
+def tim_kiem_thong_tin(query: str) -> str:
     """
-    Parse RRULE string thành APScheduler trigger
-    Format: TYPE:REPEAT;FREQ=WEEKLY;INTERVAL=2;BYDAY=MO,FR;COUNT=10
+    Tìm kiếm thông tin đã lưu trong bộ nhớ dài hạn.
     
-    Returns: (trigger, recur_type, count)
-    """
-    if not rrule_str:
-        return None, None, None
-    
-    parts = rrule_str.split(';')
-    rule_dict = {}
-    
-    for part in parts:
-        if ':' in part:
-            key, val = part.split(':', 1)
-            rule_dict[key.upper()] = val.upper()
-        elif '=' in part:
-            key, val = part.split('=', 1)
-            rule_dict[key.upper()] = val
-    
-    recur_type = rule_dict.get('TYPE', 'REPEAT')  # REPEAT or REMIND
-    freq = rule_dict.get('FREQ', '').upper()
-    interval = int(rule_dict.get('INTERVAL', 1))
-    count = int(rule_dict.get('COUNT', 0)) if 'COUNT' in rule_dict else None  # Lấy COUNT
-    
-    # Tránh chạy ngay lập tức nếu start_time quá gần hiện tại
-    from datetime import timedelta
-    now = datetime.now(VN_TZ)
-    if start_time < now + timedelta(seconds=30):
-        print(f"⚠️ [Scheduler] start_time {start_time} đã qua hoặc quá gần, điều chỉnh thành now + interval")
-        
-        if freq == 'MINUTELY':
-            start_time = now + timedelta(minutes=interval)
-        elif freq == 'HOURLY':
-            start_time = now + timedelta(hours=interval)
-        elif freq == 'DAILY':
-            start_time = now + timedelta(days=interval)
-        elif freq == 'WEEKLY':
-            start_time = now + timedelta(days=7*interval)
-        elif freq == 'MONTHLY':
-            start_time = now + timedelta(days=30*interval)
-        elif freq == 'YEARLY':
-            start_time = now + timedelta(days=365*interval)
-        else:
-            start_time = now + timedelta(minutes=1)  # Default: 1 phút sau
-        
-        print(f"   → New start_time: {start_time}")
-    
-    if freq == 'MINUTELY':
-        trigger = IntervalTrigger(minutes=interval, start_date=start_time, timezone=VN_TZ, end_date=None)
-    elif freq == 'HOURLY':
-        trigger = IntervalTrigger(hours=interval, start_date=start_time, timezone=VN_TZ, end_date=None)
-    elif freq == 'DAILY':
-        trigger = IntervalTrigger(days=interval, start_date=start_time, timezone=VN_TZ, end_date=None)
-    elif freq == 'WEEKLY':
-        # Parse BYDAY (MO,TU,WE,TH,FR,SA,SU)
-        byday_str = rule_dict.get('BYDAY', '')
-        day_map = {'MO': 'mon', 'TU': 'tue', 'WE': 'wed', 'TH': 'thu', 'FR': 'fri', 'SA': 'sat', 'SU': 'sun'}
-        days = [day_map[d.strip()] for d in byday_str.split(',') if d.strip() in day_map]
-        
-        if not days:
-            days = None  # Every day
-        
-        # Extract hour and minute from start_time
-        hour = start_time.hour
-        minute = start_time.minute
-        
-        trigger = CronTrigger(
-            day_of_week=','.join(days) if days else None,
-            hour=hour,
-            minute=minute,
-            timezone=VN_TZ
-        )
-    elif freq == 'MONTHLY':
-        trigger = IntervalTrigger(weeks=4*interval, start_date=start_time, timezone=VN_TZ, end_date=None)
-    elif freq == 'YEARLY':
-        trigger = IntervalTrigger(days=365*interval, start_date=start_time, timezone=VN_TZ, end_date=None)
-    else:
-        # Once (no recurrence)
-        trigger = DateTrigger(run_date=start_time, timezone=VN_TZ)
-        count = 1  # Chỉ 1 lần
-    
-    return trigger, recur_type, count
-
-def task_reminder_job(task_id, recur_type, count_limit=None):
-    """
-    Job callback khi đến hạn task
     Args:
-        task_id: ID của task
-        recur_type: REPEAT hoặc REMIND
-        count_limit: Số lần tối đa được phép chạy (từ COUNT trong RRULE)
-    """
-    print(f"⏰ [Scheduler] Task #{task_id} triggered (type: {recur_type}, count_limit: {count_limit})")
+        query: Từ khóa hoặc câu hỏi để tìm kiếm
     
+    Returns:
+        Kết quả tìm kiếm
+    """
     try:
-        import sys
-        import os
-        sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-        import task_manager as tm
-        
-        # QUAN TRỌNG: Dùng PostgreSQL thay vì SQLite
-        # Get task info from PostgreSQL
-        task = tm.get_task_by_id(task_id)
-        
-        if not task:
-            print(f"⚠️ [Scheduler] Task #{task_id} not found in PostgreSQL")
-            return
-        
-        # SQLite cho tracking và notification queue (temporary storage)
-        conn = sqlite3.connect(os.path.join(os.path.dirname(__file__), "user_data", "users.sqlite"))
-        conn.row_factory = sqlite3.Row
-        cursor = conn.cursor()
-        
-        # Tạo bảng tracking nếu chưa có
-        cursor.execute("""
-            CREATE TABLE IF NOT EXISTS task_run_count (
-                task_id INTEGER PRIMARY KEY,
-                run_count INTEGER DEFAULT 0,
-                last_run_at DATETIME
-            )
-        """)
-        
-        # Lấy số lần đã chạy
-        cursor.execute("SELECT run_count FROM task_run_count WHERE task_id = ?", (task_id,))
-        count_row = cursor.fetchone()
-        
-        if count_row:
-            current_run = count_row[0] + 1
+        # Get session context
+        session_context = asyncio.current_task().get_name().split("::")
+        if len(session_context) >= 2:
+            user_email = session_context[0]
+            session_id = session_context[1]
         else:
-            current_run = 1
+            return "❌ Lỗi: Không tìm thấy thông tin session"
         
-        # Kiểm tra xem đã vượt quá giới hạn chưa
-        if count_limit and current_run > count_limit:
-            print(f"🛑 [Scheduler] Task #{task_id} đã chạy {count_row[0]}/{count_limit} lần. DỪNG job.")
-            # Xóa job khỏi scheduler
-            try:
-                job_id = f"task-{task_id}"
-                SCHEDULER.remove_job(job_id)
-                print(f"✅ [Scheduler] Đã xóa job {job_id}")
-            except:
-                pass
-            conn.close()
-            return
+        session = get_or_create_session(user_email, session_id)
+        vectorstore = session.get("vectorstore")
         
-        # Cập nhật số lần chạy
-        if count_row:
-            cursor.execute(
-                "UPDATE task_run_count SET run_count = ?, last_run_at = CURRENT_TIMESTAMP WHERE task_id = ?",
-                (current_run, task_id)
-            )
-        else:
-            cursor.execute(
-                "INSERT INTO task_run_count (task_id, run_count, last_run_at) VALUES (?, ?, CURRENT_TIMESTAMP)",
-                (task_id, current_run)
-            )
-        conn.commit()
+        if not vectorstore:
+            return "❌ Lỗi: VectorStore chưa được khởi tạo"
         
-        count_info = f" ({current_run}/{count_limit})" if count_limit else f" (lần {current_run})"
-        print(f"📊 [Scheduler] Task #{task_id} chạy lần thứ {current_run}{count_info}")
-        
-        # Create notification queue table if not exists
-        cursor.execute("""
-            CREATE TABLE IF NOT EXISTS notification_queue (
-                id INTEGER PRIMARY KEY AUTOINCREMENT,
-                user_email TEXT NOT NULL,
-                task_id INTEGER NOT NULL,
-                task_title TEXT NOT NULL,
-                task_description TEXT,
-                notification_type TEXT NOT NULL,
-                created_at DATETIME DEFAULT CURRENT_TIMESTAMP,
-                sent INTEGER DEFAULT 0
-            )
-        """)
-        
-        # Insert notification for task owner
-        user_email = task['user_email']
-        cursor.execute("""
-            INSERT INTO notification_queue (user_email, task_id, task_title, task_description, notification_type)
-            VALUES (?, ?, ?, ?, ?)
-        """, (user_email, task_id, task['title'], task.get('description') or '', recur_type))
-        
-        # Insert notification for assigned users
-        assigned_to = task.get('assigned_to')
-        if assigned_to:
-            for email in assigned_to.split(','):
-                email = email.strip()
-                if email and email != user_email:
-                    cursor.execute("""
-                        INSERT INTO notification_queue (user_email, task_id, task_title, task_description, notification_type)
-                        VALUES (?, ?, ?, ?, ?)
-                    """, (email, task_id, task['title'], task.get('description') or '', recur_type))
-        
-        conn.commit()
-        conn.close()
-        
-        print(f"✅ [Scheduler] Notification queued for task #{task_id} (type: {recur_type})")
-        
-        if recur_type == 'REPEAT':
-            print(f"🔁 [Scheduler] Creating new task from #{task_id}")
-            # Clone task with new due_date based on recurrence
-            if task.get('recurrence_rule'):
-                # Parse next due date from RRULE
-                # For now, just log
-                print(f"   → Would create new task based on RRULE: {task['recurrence_rule']}")
-        else:
-            print(f"🔔 [Scheduler] Reminder only (no new task)")
-            
-    except Exception as e:
-        print(f"❌ [Scheduler] Error in task_reminder_job: {e}")
-        import traceback
-        traceback.print_exc()
-
-@app.route('/api/delete-file', methods=['POST'])
-def delete_file():
-    """API để xóa file từ CustomElement"""
-    try:
-        data = request.json
-        doc_id = data.get('doc_id')
-        file_path = data.get('file_path')
-        
-        if not doc_id or not file_path:
-            return jsonify({"error": "Missing doc_id or file_path"}), 400
-        
-        # 1. Xóa metadata từ vectorstore
-        try:
-            conn = get_vectorstore_connection()
-            cursor = conn.cursor()
-            cursor.execute("DELETE FROM embeddings WHERE id = ?", (doc_id,))
-            conn.commit()
-            conn.close()
-            print(f"✅ [API] Đã xóa metadata: {doc_id}")
-        except Exception as e:
-            print(f"⚠️ [API] Lỗi xóa metadata: {e}")
-        
-        # 2. Xóa file trên disk
-        try:
-            if os.path.exists(file_path):
-                os.remove(file_path)
-                print(f"✅ [API] Đã xóa file: {file_path}")
-        except Exception as e:
-            print(f"⚠️ [API] Lỗi xóa file: {e}")
-        
-        return jsonify({"success": True, "message": "Đã xóa thành công"})
-        
-    except Exception as e:
-        print(f"❌ [API] Lỗi delete_file: {e}")
-        return jsonify({"error": str(e)}), 500
-
-@app.route('/api/edit-file', methods=['POST'])
-def edit_file():
-    """API để sửa tên/note của file"""
-    try:
-        data = request.json
-        doc_id = data.get('doc_id')
-        new_name = data.get('new_name')
-        new_note = data.get('new_note')
-        
-        if not doc_id:
-            return jsonify({"error": "Missing doc_id"}), 400
-        
-        # Cập nhật metadata trong vectorstore
-        # (Logic này phức tạp hơn, cần update content trong ChromaDB)
-        # Tạm thời return success
-        
-        return jsonify({"success": True, "message": "Đã cập nhật (chức năng đang phát triển)"})
-        
-    except Exception as e:
-        print(f"❌ [API] Lỗi edit_file: {e}") 
-        return jsonify({"error": str(e)}), 500
-
-@app.route('/api/download-file', methods=['GET'])
-def download_file():
-    """API để tải file gốc (không bị zip) - SỬA LỖI: Xử lý khi file_path là thư mục"""
-    try:
-        file_path = request.args.get('file_path')
-        filename_param = request.args.get('filename')  # optional: original filename from client 
-        
-        # DEBUG: In ra để kiểm tra
-        print(f"\n[DEBUG Download] ========== START ==========")
-        print(f"[DEBUG Download] Received file_path: '{file_path}'")
-        print(f"[DEBUG Download] Received filename: '{filename_param}'")
-        
-        if not file_path:
-            print(f"[DEBUG Download] ERROR: file_path is None or empty")
-            return jsonify({"error": "file_path parameter is missing"}), 400
-        
-        # ===== SỬA LỖI: XỬ LÝ KHI file_path LÀ THƯ MỤC HOẶC FILE KHÔNG TỒN TẠI =====
-        # Chuẩn hóa đường dẫn (chuyển / thành \ trên Windows)
-        file_path = os.path.normpath(file_path)
-        print(f"[DEBUG Download] Normalized file_path: '{file_path}'")
-        
-        if os.path.isdir(file_path):
-            print(f"[DEBUG Download] WARNING: file_path is a DIRECTORY: '{file_path}'")
-            print(f"[DEBUG Download] Trying to find file in public/files using filename: '{filename_param}'")
-            
-            # Nếu file_path là thư mục, tìm file trong thư mục public/files
-            # bằng cách dùng filename_param
-            if filename_param:
-                # Thử tìm file trong PUBLIC_FILES_DIR
-                potential_path = os.path.join(PUBLIC_FILES_DIR, filename_param)
-                print(f"[DEBUG Download] Checking potential path: '{potential_path}'")
-                
-                if os.path.isfile(potential_path):
-                    print(f"[DEBUG Download] Found file at: '{potential_path}'")
-                    file_path = potential_path
-                else:
-                    # Thử tìm file có tên tương tự trong PUBLIC_FILES_DIR
-                    print(f"[DEBUG Download] Searching for similar files in PUBLIC_FILES_DIR...")
-                    found = False
-                    for f in os.listdir(PUBLIC_FILES_DIR):
-                        if filename_param.lower() in f.lower():
-                            file_path = os.path.join(PUBLIC_FILES_DIR, f)
-                            print(f"[DEBUG Download] Found similar file: '{file_path}'")
-                            found = True
-                            break
-                    
-                    if not found:
-                        print(f"[DEBUG Download] ERROR: Could not find file in PUBLIC_FILES_DIR")
-                        return jsonify({
-                            "error": f"Path is a directory and could not find file: {filename_param}"
-                        }), 400
-            else:
-                print(f"[DEBUG Download] ERROR: Path is a directory and no filename provided")
-                return jsonify({"error": f"Path is a directory: {file_path}"}), 400
-        
-        # Kiểm tra xem file có tồn tại không, nếu không thì tìm trong PUBLIC_FILES_DIR
-        if not os.path.exists(file_path):
-            print(f"[DEBUG Download] WARNING: File does not exist at: '{file_path}'")
-            if filename_param:
-                # Lấy chỉ tên file từ file_path (bỏ đường dẫn)
-                basename = os.path.basename(file_path)
-                potential_path = os.path.join(PUBLIC_FILES_DIR, basename)
-                print(f"[DEBUG Download] Trying with basename in PUBLIC_FILES_DIR: '{potential_path}'")
-                
-                if os.path.isfile(potential_path):
-                    print(f"[DEBUG Download] Found file at: '{potential_path}'")
-                    file_path = potential_path
-                else:
-                    print(f"[DEBUG Download] File still not found. Searching for similar files...")
-                    found = False
-                    for f in os.listdir(PUBLIC_FILES_DIR):
-                        if basename.lower() in f.lower() or filename_param.lower() in f.lower():
-                            file_path = os.path.join(PUBLIC_FILES_DIR, f)
-                            print(f"[DEBUG Download] Found similar file: '{file_path}'")
-                            found = True
-                            break
-                    
-                    if not found:
-                        print(f"[DEBUG Download] ERROR: Could not find file anywhere")
-                        return jsonify({"error": f"File not found: {file_path}"}), 404
-        # ===== KẾT THÚC SỬA LỖI =====
-        
-        print(f"[DEBUG Download] Final file_path: '{file_path}'")
-        print(f"[DEBUG Download] File exists: {os.path.exists(file_path)}")
-        print(f"[DEBUG Download] Is file: {os.path.isfile(file_path)}")
-            
-        if not os.path.exists(file_path):
-            print(f"[DEBUG Download] ERROR: File not found at: {file_path}")
-            return jsonify({"error": f"File not found: {file_path}"}), 404
-            
-        if not os.path.isfile(file_path):
-            print(f"[DEBUG Download] ERROR: Path is not a file!")
-            return jsonify({"error": f"Path is not a file: {file_path}"}), 400
-        
-        # Lấy tên file gốc (ưu tiên tên gốc truyền lên nếu có)
-        filename = filename_param or os.path.basename(file_path)
-        
-        # ===== SỬA LỖI: THÊM EXTENSION VÀO FILENAME =====
-        # Nếu filename không có extension, lấy từ file_path
-        if filename and '.' not in filename:
-            ext = os.path.splitext(file_path)[1]
-            if ext:
-                filename = filename + ext
-                print(f"[DEBUG Download] Added extension: '{ext}' to filename")
-        
-        print(f"[DEBUG Download] Final filename: '{filename}'")
-        
-        # Detect mimetype
-        import mimetypes
-        mimetype, _ = mimetypes.guess_type(filename)
-        if not mimetype:
-            mimetype = 'application/octet-stream'
-        
-        print(f"[DEBUG Download] Mimetype: {mimetype}")
-        print(f"[DEBUG Download] Sending file...")
-        
-        # Stream file trực tiếp về browser với mimetype đúng
-        from flask import send_file
-        result = send_file(
-            file_path,
-            as_attachment=True,
-            download_name=filename,
-            mimetype=mimetype
+        # Search vector DB
+        results = vectorstore.similarity_search(
+            query,
+            k=5,
+            filter={"user_email": user_email}
         )
         
-        print(f"[DEBUG Download] ========== SUCCESS ==========\n")
-        return result
+        if not results:
+            return "❌ Không tìm thấy thông tin liên quan"
+        
+        # Format results
+        output = "🔍 **Kết quả tìm kiếm:**\n\n"
+        for i, doc in enumerate(results, 1):
+            content = decode_utf8_safe(doc.page_content)
+            timestamp = doc.metadata.get("timestamp", "N/A")
+            output += f"{i}. {content}\n   📅 {timestamp}\n\n"
+        
+        return output
         
     except Exception as e:
-        import traceback
-        traceback.print_exc()
-        print(f"❌ [API] Lỗi download_file: {e}")
-        return jsonify({"error": str(e)}), 500
+        logger.error(f"❌ Error in tim_kiem_thong_tin: {e}")
+        return f"❌ Lỗi khi tìm kiếm: {str(e)}"
 
-@app.route('/health', methods=['GET'])
-def health():
+@tool
+def tim_kiem_san_pham(query: str, top_k: int = 10) -> str:
+    """
+    Tìm kiếm sản phẩm từ API OCRM.
+    
+    Args:
+        query: Từ khóa tìm kiếm sản phẩm
+        top_k: Số lượng kết quả tối đa
+    
+    Returns:
+        Danh sách sản phẩm tìm được
+    """
+    try:
+        payload = {
+            "search": query,
+            "limit": top_k
+        }
+        
+        response = requests.post(
+            SEARCH_API_URL,
+            json=payload,
+            timeout=10
+        )
+        
+        if not response.ok:
+            return f"❌ Lỗi API: {response.status_code}"
+        
+        data = response.json()
+        products = data.get("message", {}).get("data", [])
+        
+        if not products:
+            return f"❌ Không tìm thấy sản phẩm với từ khóa: {query}"
+        
+        # Format output
+        output = f"🛍️ **Tìm thấy {len(products)} sản phẩm:**\n\n"
+        for i, product in enumerate(products, 1):
+            name = product.get("item_name", "N/A")
+            code = product.get("item_code", "N/A")
+            price = product.get("standard_rate", 0)
+            stock = product.get("actual_qty", 0)
+            
+            output += f"{i}. **{name}**\n"
+            output += f"   📦 Mã: {code}\n"
+            output += f"   💰 Giá: {price:,.0f} VNĐ\n"
+            output += f"   📊 Tồn kho: {stock}\n\n"
+        
+        return output
+        
+    except Exception as e:
+        logger.error(f"❌ Error in tim_kiem_san_pham: {e}")
+        return f"❌ Lỗi khi tìm kiếm sản phẩm: {str(e)}"
+
+@tool
+def tao_task(title: str, description: str = "", due_date: str = "") -> str:
+    """
+    Tạo task/công việc mới.
+    
+    Args:
+        title: Tiêu đề task
+        description: Mô tả chi tiết
+        due_date: Hạn hoàn thành (định dạng: YYYY-MM-DD HH:MM)
+    
+    Returns:
+        Kết quả tạo task
+    """
+    try:
+        # Get session context
+        session_context = asyncio.current_task().get_name().split("::")
+        if len(session_context) >= 2:
+            user_email = session_context[0]
+        else:
+            return "❌ Lỗi: Không tìm thấy thông tin user"
+        
+        # Create task
+        task_id = tm.add_task(
+            title=title,
+            description=description,
+            due_date=due_date,
+            user_email=user_email
+        )
+        
+        if task_id:
+            logger.info(f"✅ Created task #{task_id} for {user_email}")
+            return f"✅ Đã tạo task #{task_id}: {title}"
+        else:
+            return "❌ Lỗi khi tạo task"
+        
+    except Exception as e:
+        logger.error(f"❌ Error in tao_task: {e}")
+        return f"❌ Lỗi: {str(e)}"
+
+@tool
+def xem_task() -> str:
+    """
+    Xem danh sách task đang có.
+    
+    Returns:
+        Danh sách task
+    """
+    try:
+        # Get session context
+        session_context = asyncio.current_task().get_name().split("::")
+        if len(session_context) >= 2:
+            user_email = session_context[0]
+        else:
+            return "❌ Lỗi: Không tìm thấy thông tin user"
+        
+        # Get tasks
+        tasks = tm.get_tasks(user_email=user_email, status="pending")
+        
+        if not tasks:
+            return "📋 Bạn chưa có task nào"
+        
+        # Format output
+        output = f"📋 **Danh sách task ({len(tasks)}):**\n\n"
+        for task in tasks:
+            task_id = task.get("id")
+            title = task.get("title", "Untitled")
+            due = task.get("due_date", "N/A")
+            status = task.get("status", "pending")
+            
+            output += f"**#{task_id}: {title}**\n"
+            output += f"   ⏰ Hạn: {due}\n"
+            output += f"   📊 Trạng thái: {status}\n\n"
+        
+        return output
+        
+    except Exception as e:
+        logger.error(f"❌ Error in xem_task: {e}")
+        return f"❌ Lỗi: {str(e)}"
+
+# =========================================================
+# AGENT INITIALIZATION
+# =========================================================
+
+async def initialize_agent_for_session(user_email: str, session_id: str, mode: str = "AGENT"):
+    """Initialize agent executor for a session"""
+    session = get_or_create_session(user_email, session_id)
+    
+    if session.get("agent_executor") is None:
+        logger.info(f"🤖 Initializing agent for {user_email} (mode: {mode})")
+        
+        # Get or create vectorstore
+        if session.get("vectorstore") is None:
+            vectorstore = await initialize_vectorstore()
+            session["vectorstore"] = vectorstore
+            session["retriever"] = vectorstore.as_retriever(search_kwargs={"k": 100})
+        
+        # Define tools based on mode
+        if mode == "SELL":
+            tools_list = [tim_kiem_san_pham]
+        else:  # AGENT mode
+            tools_list = [
+                luu_thong_tin,
+                tim_kiem_thong_tin,
+                tim_kiem_san_pham,
+                tao_task,
+                xem_task
+            ]
+        
+        # Create system prompt
+        system_prompt = """Bạn là trợ lý AI thông minh của Oshima. Bạn có thể:
+        
+1. Lưu và tìm kiếm thông tin
+2. Quản lý task/công việc
+3. Tìm kiếm sản phẩm
+4. Trả lời câu hỏi
+
+Hãy sử dụng các công cụ (tools) một cách thông minh để hỗ trợ người dùng.
+Luôn trả lời bằng tiếng Việt và thân thiện.
+
+Chat History: {chat_history}
+"""
+        
+        # Create agent prompt
+        agent_prompt = ChatPromptTemplate.from_messages([
+            ("system", system_prompt),
+            MessagesPlaceholder(variable_name="chat_history", optional=True),
+            ("human", "{input}"),
+            MessagesPlaceholder(variable_name="agent_scratchpad")
+        ])
+        
+        # Create agent
+        agent = create_openai_tools_agent(
+            llm=llm_logic,
+            tools=tools_list,
+            prompt=agent_prompt
+        )
+        
+        # Create agent executor
+        agent_executor = AgentExecutor(
+            agent=agent,
+            tools=tools_list,
+            verbose=True,
+            handle_parsing_errors=True,
+            return_intermediate_steps=True,
+            max_iterations=5
+        )
+        
+        session["agent_executor"] = agent_executor
+        logger.info(f"✅ Agent initialized for {user_email}")
+    
+    return session["agent_executor"]
+
+# =========================================================
+# STREAMING HANDLER
+# =========================================================
+
+async def stream_agent_response(
+    agent_executor: AgentExecutor,
+    user_input: str,
+    chat_history: List[Dict[str, str]],
+    user_email: str,
+    session_id: str
+) -> str:
+    """
+    Execute agent and stream response token by token
+    
+    Returns:
+        Final complete response
+    """
+    # Set task name for tool context
+    task = asyncio.current_task()
+    task.set_name(f"{user_email}::{session_id}")
+    
+    # Convert chat history to LangChain format
+    lc_history = []
+    for msg in chat_history[-10:]:  # Last 10 messages
+        if msg["role"] == "user":
+            lc_history.append(HumanMessage(content=msg["content"]))
+        else:
+            lc_history.append(AIMessage(content=msg["content"]))
+    
+    # Execute agent
+    try:
+        result = await agent_executor.ainvoke({
+            "input": user_input,
+            "chat_history": lc_history
+        })
+        
+        final_response = result.get("output", "")
+        return final_response
+        
+    except Exception as e:
+        logger.error(f"❌ Agent execution error: {e}")
+        logger.error(traceback.format_exc())
+        return f"❌ Lỗi khi xử lý: {str(e)}"
+
+# =========================================================
+# FASTAPI APP
+# =========================================================
+
+@asynccontextmanager
+async def lifespan(app: FastAPI):
+    """Lifecycle manager for FastAPI app"""
+    # Startup
+    logger.info("🚀 Starting API Server...")
+    await initialize_vectorstore()
+    logger.info("✅ API Server ready!")
+    
+    yield
+    
+    # Shutdown
+    logger.info("👋 Shutting down API Server...")
+
+# Create FastAPI app
+app = FastAPI(
+    title="AI Assistant API",
+    description="Backend API for AI Assistant with streaming support",
+    version="1.0.0",
+    lifespan=lifespan
+)
+
+# Add CORS middleware
+app.add_middleware(
+    CORSMiddleware,
+    allow_origins=["*"],  # In production, specify exact origins
+    allow_credentials=True,
+    allow_methods=["*"],
+    allow_headers=["*"],
+)
+
+# =========================================================
+# API ENDPOINTS
+# =========================================================
+
+@app.get("/")
+async def root():
     """Health check endpoint"""
-    return jsonify({"status": "ok"})
+    return {
+        "status": "ok",
+        "message": "AI Assistant API Server is running",
+        "version": "1.0.0"
+    }
 
-@app.route('/api/get-users', methods=['GET'])
-def get_users():
-    """API để lấy danh sách users cho dropdown assign"""
+@app.get("/health")
+async def health():
+    """Detailed health check"""
+    return {
+        "status": "healthy",
+        "vectorstore": _SHARED_VECTORSTORE is not None,
+        "active_sessions": len(USER_SESSIONS),
+        "timestamp": datetime.now(VN_TZ).isoformat()
+    }
+
+@app.post("/chat")
+async def chat_endpoint(request: ChatRequest):
+    """
+    Main chat endpoint with dual-mode support:
+    - stream=True: Server-Sent Events (SSE) for token-by-token streaming
+    - stream=False: Single JSON response
+    """
     try:
-        import sys
-        import os
-        sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-        import task_manager as tm
+        user_email = request.user_email.lower().strip()
+        session_id = request.session_id
+        user_input = request.message.strip()
+        mode = request.mode
         
-        users = tm.get_all_users()
-        return jsonify({"success": True, "users": users})
+        if not user_input:
+            raise HTTPException(status_code=400, detail="Message cannot be empty")
         
-    except Exception as e:
-        import traceback
-        traceback.print_exc()
-        print(f"❌ [API] Lỗi get_users: {e}")
-        return jsonify({"error": str(e)}), 500
-
-@app.route('/api/get-filtered-tasks', methods=['GET'])
-def get_filtered_tasks():
-    """API để lấy filtered tasks từ session (cho xem_cong_viec_cua)"""
-    try:
-        # Get session_id from query param
-        session_id = request.args.get('session_id')
-        if not session_id:
-            return jsonify({"error": "Missing session_id"}), 400
+        # Get or create session
+        session = get_or_create_session(user_email, session_id)
         
-        # Try to get filtered_tasks from Chainlit session
-        # Note: This is a simplified version - in production you'd need proper session management
-        # For now, we'll return all tasks if session lookup fails
+        # Initialize agent if needed
+        agent_executor = await initialize_agent_for_session(user_email, session_id, mode)
         
-        import sys
-        import os
-        sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-        import task_manager as tm
+        # Get chat history
+        chat_history = get_chat_history(user_email, session_id)
         
-        # Fallback: get all tasks if no filter
-        user_email = request.args.get('user_email')
-        assigned_to = request.args.get('assigned_to')
+        # Add user message to history
+        add_to_chat_history(user_email, session_id, "user", user_input)
         
-        tasks = tm.get_tasks(
-            user_email=user_email if user_email else None,
-            assigned_to=assigned_to if assigned_to else None
-        )
-        
-        return jsonify({"success": True, "tasks": tasks})
-        
-    except Exception as e:
-        import traceback
-        traceback.print_exc()
-        print(f"❌ [API] Lỗi get_filtered_tasks: {e}")
-        return jsonify({"error": str(e)}), 500
-
-@app.route('/api/scheduler/jobs', methods=['GET'])
-def get_scheduler_jobs():
-    """API để xem danh sách jobs trong scheduler"""
-    try:
-        if not SCHEDULER:
-            return jsonify({"error": "Scheduler not initialized"}), 500
-        
-        jobs = []
-        for job in SCHEDULER.get_jobs():
-            jobs.append({
-                'id': job.id,
-                'name': job.name,
-                'next_run_time': str(job.next_run_time) if job.next_run_time else None,
-                'trigger': str(job.trigger)
-            })
-        
-        return jsonify({
-            "success": True, 
-            "scheduler_running": SCHEDULER.running,
-            "jobs_count": len(jobs),
-            "jobs": jobs
-        })
-        
-    except Exception as e:
-        import traceback
-        traceback.print_exc()
-        print(f"❌ [API] Lỗi get_scheduler_jobs: {e}")
-        return jsonify({"error": str(e)}), 500
-
-@app.route('/api/edit-task', methods=['POST'])
-def edit_task():
-    """API để sửa task từ TaskGrid"""
-    try:
-        data = request.json
-        print(f"\n[DEBUG] Received data: {data}\n")
-        
-        task_id = data.get('task_id')
-        title = data.get('title')
-        description = data.get('description')
-        due_date = data.get('due_date')
-        priority = data.get('priority')
-        tags = data.get('tags')  # List
-        recurrence_rule = data.get('recurrence_rule')  # RRULE string
-        assigned_to = data.get('assigned_to')  # Comma-separated emails
-
-        # Cho phép client gửi null để clear assigned_to
-        if 'assigned_to' in data and assigned_to is None:
-            assigned_to = ''
-        
-        if not task_id:
-            return jsonify({"error": "Missing task_id"}), 400
-        
-        # Import task_manager
-        import sys
-        import os
-        sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-        import task_manager as tm
-        
-        print(f"[DEBUG] Updating task #{task_id}...")
-        print(f"  - due_date: {due_date}")
-        print(f"  - assigned_to: {assigned_to}")
-        print(f"  - recurrence_rule: {recurrence_rule}")
-        
-        # Get user_email từ task hiện tại (frontend không gửi)
-        existing_task = tm.get_task_by_id(task_id)
-        if not existing_task:
-            return jsonify({"error": "Task not found"}), 404
-        
-        user_email = existing_task.get('user_email', 'default@local')
-        print(f"  - user_email (from DB): {user_email}")
-
-        # Chuẩn hóa danh sách người được giao trước khi cập nhật
-        old_assigned = set()
-        if existing_task.get('assigned_to'):
-            old_assigned = {e.strip() for e in existing_task['assigned_to'].split(',') if e and e.strip()}
-        new_assigned_set = {e.strip() for e in assigned_to.split(',')} if assigned_to else set()
-        new_assigned_set = {e for e in new_assigned_set if e}
-        
-        
-        # Update task
-        success = tm.update_task(
-            task_id=task_id,
-            user_email=user_email,
-            title=title if title else None,
-            description=description if description else None,
-            due_date=due_date if due_date else None,
-            priority=priority if priority else None,
-            tags=tags if tags else None,
-            assigned_to=assigned_to,
-            recurrence_rule=recurrence_rule
-        )
-        
-        print(f"[DEBUG] Update result: {success}")
-        
-        if success:
-            print(f"✅ [API] Đã cập nhật task #{task_id} (recurrence: {recurrence_rule}, assigned_to: {assigned_to})")
-            
-            # Gửi notification cho users mới được giao task
-            newly_assigned = new_assigned_set - old_assigned
-            removed_assigned = old_assigned - new_assigned_set
-
-            if newly_assigned:
-                print(f"📬 [Notification] Phát hiện {len(newly_assigned)} user mới được giao: {newly_assigned}")
-                send_assignment_notification(
-                    task_id=task_id,
-                    task_title=title or existing_task.get('title', ''),
-                    task_description=description or existing_task.get('description', ''),
-                    assigned_emails=list(newly_assigned),
-                    assigned_by_email=user_email
-                )
-
-            if removed_assigned:
-                print(f"🧹 [Acknowledgment] Loại bỏ {len(removed_assigned)} user khỏi danh sách xác nhận: {removed_assigned}")
-                tm.remove_acknowledgment_requests(task_id, list(removed_assigned))
-            
-            # Update scheduler with RRULE logic
-            if recurrence_rule and due_date:
+        # STREAMING MODE
+        if request.stream:
+            async def generate_stream():
+                """Generator for SSE streaming"""
                 try:
-                    init_scheduler()
-                    
-                    # Remove old job if exists
-                    job_id = f"task-{task_id}"
-                    try:
-                        SCHEDULER.remove_job(job_id)
-                        print(f"🗑️ [Scheduler] Removed old job: {job_id}")
-                    except:
-                        pass
-                    
-                    # Parse due_date
-                    if isinstance(due_date, str):
-                        # Try multiple formats including dd/mm/yyyy
-                        for fmt in ['%d/%m/%Y %H:%M', '%Y-%m-%d %H:%M:%S', '%Y-%m-%d %H:%M', '%Y-%m-%dT%H:%M']:
-                            try:
-                                start_time = datetime.strptime(due_date, fmt)
-                                break
-                            except:
-                                continue
-                        else:
-                            print(f"⚠️ [Scheduler] Invalid date format: {due_date}")
-                            return jsonify({"success": True, "message": f"Đã cập nhật task #{task_id} (no scheduler)"})
-                    else:
-                        start_time = due_date
-                    
-                    start_time = VN_TZ.localize(start_time) if start_time.tzinfo is None else start_time
-                    
-                    # Parse RRULE and create trigger
-                    trigger, recur_type, count_limit = parse_rrule_to_trigger(recurrence_rule, start_time)
-                    
-                    if trigger:
-                        # Reset run count khi update job mới
-                        conn = sqlite3.connect(os.path.join(os.path.dirname(__file__), "user_data", "users.sqlite"))
-                        cursor = conn.cursor()
-                        cursor.execute("""
-                            CREATE TABLE IF NOT EXISTS task_run_count (
-                                task_id INTEGER PRIMARY KEY,
-                                run_count INTEGER DEFAULT 0,
-                                last_run_at DATETIME
-                            )
-                        """)
-                        cursor.execute("DELETE FROM task_run_count WHERE task_id = ?", (task_id,))
-                        conn.commit()
-                        conn.close()
-                        
-                        SCHEDULER.add_job(
-                            task_reminder_job,
-                            trigger=trigger,
-                            id=job_id,
-                            args=[task_id, recur_type, count_limit],  # Truyền count_limit
-                            replace_existing=True
-                        )
-                        next_run = SCHEDULER.get_job(job_id).next_run_time if SCHEDULER.get_job(job_id) else None
-                        count_info = f" (max {count_limit} lần)" if count_limit else ""
-                        print(f"✅ [Scheduler] Added job: {job_id}{count_info}")
-                        print(f"   → Trigger: {trigger}")
-                        print(f"   → Type: {recur_type}")
-                        print(f"   → Next run: {next_run}")
-                    else:
-                        print(f"⚠️ [Scheduler] No trigger created for RRULE: {recurrence_rule}")
-                except Exception as e:
-                    import traceback
-                    traceback.print_exc()
-                    print(f"⚠️ [Scheduler] Failed to update: {e}")
-            
-            return jsonify({"success": True, "message": f"Đã cập nhật task #{task_id}"})
-        else:
-            return jsonify({"error": "Task not found or no changes"}), 404
-            
-    except Exception as e:
-        import traceback
-        traceback.print_exc()
-        print(f"❌ [API] Lỗi edit_task: {e}")
-        return jsonify({"error": str(e)}), 500
-
-@app.route('/api/delete-task', methods=['POST'])
-def delete_task():
-    """API để xóa task từ TaskGrid"""
-    try:
-        data = request.json
-        task_id = data.get('task_id')
-        
-        if not task_id:
-            return jsonify({"error": "Missing task_id"}), 400
-        
-        # Import task_manager
-        import sys
-        import os
-        sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-        import task_manager as tm
-        
-        # Get user_email from existing task (because frontend doesn't send it)
-        existing_task = tm.get_task_by_id(task_id)
-        if not existing_task:
-            return jsonify({"error": "Task not found"}), 404
-        
-        user_email = existing_task.get('user_email', 'default@local')
-        print(f"[DEBUG] Deleting task #{task_id} for user {user_email}")
-        
-        # 1. Xóa scheduler job nếu có
-        try:
-            init_scheduler()
-            job_id = f"task-{task_id}"
-            SCHEDULER.remove_job(job_id)
-            print(f"🗑️ [Scheduler] Removed job: {job_id}")
-        except Exception as e:
-            print(f"⚠️ [Scheduler] Job {job_id} không tồn tại hoặc đã xóa: {e}")
-        
-        # 2. Xóa notification chưa gửi trong queue
-        try:
-            conn = sqlite3.connect(os.path.join(os.path.dirname(__file__), "user_data", "users.sqlite"))
-            cursor = conn.cursor()
-            cursor.execute("DELETE FROM notification_queue WHERE task_id = ? AND sent = 0", (task_id,))
-            deleted_count = cursor.rowcount
-            conn.commit()
-            conn.close()
-            if deleted_count > 0:
-                print(f"🗑️ [Notification] Xóa {deleted_count} notification chưa gửi cho task #{task_id}")
-        except Exception as e:
-            print(f"⚠️ [Notification] Lỗi xóa notification queue: {e}")
-        
-        # 3. Xóa run count tracking
-        try:
-            conn = sqlite3.connect(os.path.join(os.path.dirname(__file__), "user_data", "users.sqlite"))
-            cursor = conn.cursor()
-            cursor.execute("DELETE FROM task_run_count WHERE task_id = ?", (task_id,))
-            conn.commit()
-            conn.close()
-            print(f"🗑️ [Tracking] Xóa run count cho task #{task_id}")
-        except Exception as e:
-            print(f"⚠️ [Tracking] Lỗi xóa run count: {e}")
-        
-        # 4. Xóa task khỏi database
-        success = tm.delete_task(task_id, user_email)
-        
-        if success:
-            print(f"✅ [API] Đã xóa task #{task_id} và toàn bộ dữ liệu liên quan")
-            return jsonify({"success": True, "message": f"Đã xóa task #{task_id}"})
-        else:
-            return jsonify({"error": "Task not found"}), 404
-            
-    except Exception as e:
-        import traceback
-        traceback.print_exc()
-        print(f"❌ [API] Lỗi delete_task: {e}")
-        return jsonify({"error": str(e)}), 500
-
-@app.route('/api/complete-task', methods=['POST'])
-def complete_task():
-    """API để đánh dấu hoàn thành task từ TaskGrid"""
-    try:
-        data = request.json
-        task_id = data.get('task_id')
-        
-        if not task_id:
-            return jsonify({"error": "Missing task_id"}), 400
-        
-        # Import task_manager
-        import sys
-        import os
-        sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-        import task_manager as tm
-        
-        # Get user_email from session
-        user_email = data.get('user_email', 'default@local')
-        
-        success = tm.mark_complete(task_id, user_email)
-        
-        if success:
-            print(f"✅ [API] Đã hoàn thành task #{task_id}")
-            return jsonify({"success": True, "message": f"Đã hoàn thành task #{task_id}"})
-        else:
-            return jsonify({"error": "Task not found"}), 404
-            
-    except Exception as e:
-        import traceback
-        traceback.print_exc()
-        print(f"❌ [API] Lỗi complete_task: {e}")
-        return jsonify({"error": str(e)}), 500
-
-@app.route('/api/acknowledge-task', methods=['POST'])
-def acknowledge_task():
-    """API để xác nhận nhận task từ TaskGrid"""
-    try:
-        data = request.json
-        task_id = data.get('task_id')
-        user_email = data.get('user_email', 'default@local')
-        
-        if not task_id:
-            return jsonify({"error": "Missing task_id"}), 400
-        
-        # Import task_manager
-        import sys
-        import os
-        sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-        import task_manager as tm
-        
-        success = tm.acknowledge_task(task_id, user_email)
-        
-        if success:
-            print(f"✅ [API] User {user_email} đã xác nhận task #{task_id}")
-            return jsonify({"success": True, "message": f"Đã xác nhận task #{task_id}"})
-        else:
-            return jsonify({"error": "Failed to acknowledge task"}), 500
-            
-    except Exception as e:
-        import traceback
-        traceback.print_exc()
-        print(f"❌ [API] Lỗi acknowledge_task: {e}")
-        return jsonify({"error": str(e)}), 500
-
-@app.route('/api/task-acknowledgments/<int:task_id>', methods=['GET'])
-def get_task_acknowledgments(task_id):
-    """API để lấy trạng thái xác nhận của task"""
-    try:
-        import sys
-        import os
-        sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-        import task_manager as tm
-        
-        ack_status = tm.get_acknowledgment_status(task_id)
-        
-        return jsonify({
-            "success": True,
-            "task_id": task_id,
-            "acknowledgments": ack_status
-        })
-            
-    except Exception as e:
-        import traceback
-        traceback.print_exc()
-        print(f"❌ [API] Lỗi get_task_acknowledgments: {e}")
-        return jsonify({"error": str(e)}), 500
-
-@app.route('/api/register-fcm-token', methods=['POST'])
-def register_fcm_token():
-    """API để đăng ký FCM token từ frontend"""
-    try:
-        data = request.json
-        fcm_token = data.get('token')
-        user_email = data.get('user_email', 'default@local')
-        
-        if not fcm_token:
-            return jsonify({"error": "Missing FCM token"}), 400
-        
-        # Connect to users.db
-        conn = sqlite3.connect(os.path.join(os.path.dirname(__file__), "user_data", "users.sqlite"))
-        cursor = conn.cursor()
-        
-        # Insert or replace FCM token
-        cursor.execute("""
-            INSERT OR REPLACE INTO fcm_tokens (user_email, fcm_token, created_at, updated_at)
-            VALUES (?, ?, datetime('now'), datetime('now'))
-        """, (user_email, fcm_token))
-        
-        conn.commit()
-        conn.close()
-        
-        return jsonify({"success": True, "message": "Token registered"})
-        
-    except Exception as e:
-        import traceback
-        traceback.print_exc()
-        return jsonify({"error": str(e)}), 500
-
-# Global storage for user selections
-USER_SELECTIONS = {}
-
-@app.route('/api/store-selection', methods=['POST', 'OPTIONS'])
-def store_selection():
-    """API lưu selection từ UserGrid vào memory và trả về task data nếu là filter"""
-    # Handle preflight
-    if request.method == 'OPTIONS':
-        return jsonify({"success": True}), 200
-    
-    try:
-        print(f"[Store Selection] Received request: {request.json}")
-        data = request.json
-        selected_emails = data.get('selected_emails', [])
-        context = data.get('context', 'task')
-        action_type = data.get('action_type', 'select')
-        
-        if not selected_emails:
-            return jsonify({"error": "No users selected"}), 400
-        
-        # Generate unique ID
-        import uuid, time
-        selection_id = str(uuid.uuid4())[:8]
-        
-        # Store in global dict with timestamp
-        USER_SELECTIONS[selection_id] = {
-            'selected_emails': selected_emails,
-            'context': context,
-            'timestamp': time.time(),
-            'action_type': action_type
-        }
-        
-        print(f"[Store Selection] ID={selection_id}, Emails={selected_emails}, Context={context}")
-        
-        response_data = {
-            "success": True,
-            "selection_id": selection_id,
-            "count": len(selected_emails)
-        }
-        
-        # If filter mode, fetch tasks immediately
-        if action_type == 'filter':
-            # Get current user from request (need to pass from frontend)
-            current_user = data.get('current_user_email')
-            if current_user:
-                import sys
-                import os
-                sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-                import task_manager as tm
-                
-                # Get tasks for selected users
-                all_tasks = []
-                for email in selected_emails:
-                    tasks = tm.get_tasks(
-                        user_email=None,
-                        assigned_to=email,
-                        status=None
+                    # Execute agent
+                    final_response = await stream_agent_response(
+                        agent_executor=agent_executor,
+                        user_input=user_input,
+                        chat_history=chat_history,
+                        user_email=user_email,
+                        session_id=session_id
                     )
-                    # Filter: only tasks created by current user
-                    filtered = [t for t in tasks if t.get('assigned_by') == current_user]
-                    all_tasks.extend(filtered)
-                
-                response_data['tasks'] = all_tasks
-                response_data['task_count'] = len(all_tasks)
+                    
+                    # Stream response token by token
+                    for char in final_response:
+                        yield f"data: {json.dumps({'token': char, 'done': False})}\n\n"
+                        await asyncio.sleep(0.01)  # Small delay for smooth streaming
+                    
+                    # Send completion signal
+                    yield f"data: {json.dumps({'token': '', 'done': True, 'full_response': final_response})}\n\n"
+                    
+                    # Add to history
+                    add_to_chat_history(user_email, session_id, "assistant", final_response)
+                    
+                except Exception as e:
+                    error_msg = f"❌ Lỗi: {str(e)}"
+                    yield f"data: {json.dumps({'token': '', 'done': True, 'error': error_msg})}\n\n"
+            
+            return StreamingResponse(
+                generate_stream(),
+                media_type="text/event-stream",
+                headers={
+                    "Cache-Control": "no-cache",
+                    "Connection": "keep-alive",
+                    "X-Accel-Buffering": "no"
+                }
+            )
         
-        return jsonify(response_data)
-        
-    except Exception as e:
-        import traceback
-        traceback.print_exc()
-        return jsonify({"error": str(e)}), 500
-
-@app.route('/api/get-pending-selection', methods=['GET'])
-def get_pending_selection():
-    """Get pending user selection for a specific user email."""
-    try:
-        current_user = request.args.get('user_email')
-        if not current_user:
-            return jsonify({"success": False, "error": "Missing user_email"}), 400
-        
-        # Find matching selection for this user
-        for sel_id, sel_data in USER_SELECTIONS.items():
-            if sel_data.get('context') == 'filter':
-                # Check if created recently (within last 2 minutes)
-                import time
-                if time.time() - sel_data.get('timestamp', 0) < 120:
-                    return jsonify({
-                        "success": True,
-                        "selection_id": sel_id,
-                        "selected_emails": sel_data.get('selected_emails', []),
-                        "context": sel_data.get('context')
-                    })
-        
-        return jsonify({"success": False, "message": "No pending selection"})
-        
-    except Exception as e:
-        logging.error(f"[Get Pending Selection] Error: {e}")
-        import traceback
-        traceback.print_exc()
-        return jsonify({"error": str(e)}), 500
-
-@app.route('/api/clear-selection', methods=['POST'])
-def clear_selection():
-    """Clear a pending user selection."""
-    try:
-        data = request.json or {}
-        user_email = data.get('user_email')
-        
-        if not user_email:
-            return jsonify({"success": False, "error": "Missing user_email"}), 400
-        
-        # Remove all filter selections (they're temporary)
-        cleared = 0
-        to_remove = []
-        for sel_id, sel_data in USER_SELECTIONS.items():
-            if sel_data.get('context') == 'filter':
-                to_remove.append(sel_id)
-        
-        for sel_id in to_remove:
-            del USER_SELECTIONS[sel_id]
-            cleared += 1
-        
-        return jsonify({"success": True, "cleared_count": cleared})
-        
-    except Exception as e:
-        logging.error(f"[Clear Selection] Error: {e}")
-        import traceback
-        traceback.print_exc()
-        return jsonify({"error": str(e)}), 500
-
-# Global storage for programmatic messages
-PENDING_MESSAGES = {}
-
-@app.route('/api/send-message', methods=['POST', 'OPTIONS'])
-def send_message():
-    """Store message to be processed by Chainlit on_message handler"""
-    if request.method == 'OPTIONS':
-        return '', 204
-    
-    try:
-        data = request.json
-        user_email = data.get('user_email')
-        message_text = data.get('message_text')
-        
-        if not user_email or not message_text:
-            return jsonify({"error": "Missing user_email or message_text"}), 400
-        
-        # Store message to be picked up by on_message
-        PENDING_MESSAGES[user_email] = {
-            'text': message_text,
-            'timestamp': datetime.now().isoformat()
-        }
-        
-        logging.info(f"[API] Stored pending message for {user_email}: {message_text}")
-        return jsonify({"success": True, "message": "Message stored for processing"})
-        
-    except Exception as e:
-        logging.error(f"[Send Message] Error: {e}")
-        import traceback
-        traceback.print_exc()
-        return jsonify({"error": str(e)}), 500
-
-@app.route('/api/get-pending-message', methods=['POST', 'OPTIONS'])
-def get_pending_message():
-    """Retrieve and clear pending message for user"""
-    if request.method == 'OPTIONS':
-        return '', 204
-    
-    try:
-        data = request.json
-        user_email = data.get('user_email')
-        
-        if not user_email:
-            return jsonify({"error": "Missing user_email"}), 400
-        
-        # Get and remove pending message
-        pending = PENDING_MESSAGES.pop(user_email, None)
-        
-        if pending:
-            logging.info(f"[API] Retrieved pending message for {user_email}: {pending['text']}")
-            return jsonify({"success": True, "message": pending})
+        # NON-STREAMING MODE
         else:
-            return jsonify({"success": True, "message": None})
-        
-    except Exception as e:
-        logging.error(f"[Get Pending Message] Error: {e}")
-        import traceback
-        traceback.print_exc()
-        return jsonify({"error": str(e)}), 500
-
-@app.route('/api/filter-user-tasks', methods=['POST', 'OPTIONS'])
-def filter_user_tasks():
-    """Handle user selection for filtering tasks - returns task data immediately (supports multi-select)"""
-    if request.method == 'OPTIONS':
-        return '', 204
-    
-    try:
-        import task_manager as tm
-        
-        data = request.json
-        selected_emails = data.get('selected_emails')  # Now accepts array of emails
-        current_user_email = data.get('current_user_email')
-        
-        if not selected_emails or not current_user_email:
-            return jsonify({"error": "Missing required fields"}), 400
-        
-        # Support both single email (string) and multiple emails (array)
-        if isinstance(selected_emails, str):
-            selected_emails = [selected_emails]
-        
-        logging.info(f"[Filter Tasks] User={current_user_email}, Targets={selected_emails}")
-        
-        # Get tasks for all selected users
-        all_filtered_tasks = []
-        for email in selected_emails:
-            tasks = tm.get_tasks(
-                user_email=None,
-                assigned_to=email,
-                status=None
+            final_response = await stream_agent_response(
+                agent_executor=agent_executor,
+                user_input=user_input,
+                chat_history=chat_history,
+                user_email=user_email,
+                session_id=session_id
             )
-            # Filter: only tasks created by current user
-            filtered = [t for t in tasks if t.get('assigned_by') == current_user_email]
-            all_filtered_tasks.extend(filtered)
-        
-        filtered_tasks = all_filtered_tasks
-        
-        if not filtered_tasks:
-            return jsonify({
-                "success": True,
-                "tasks": [],
-                "message": f"Bạn chưa giao công việc nào cho {selected_email}"
-            })
-        
-        # Get user names
-        all_users = tm.get_all_users()
-        user_name_map = {u['email']: u.get('name') or u['email'].split('@')[0] for u in all_users}
-        
-        # Build task data
-        task_data = []
-        for task in filtered_tasks:
-            import json
-            tags_list = task.get('tags', [])
-            if isinstance(tags_list, str):
-                try:
-                    tags_list = json.loads(tags_list)
-                except:
-                    tags_list = []
             
-            due_date = task.get('due_date')
-            if due_date and hasattr(due_date, 'strftime'):
-                due_date = due_date.strftime('%d/%m/%Y %H:%M')
-            elif due_date:
-                due_date = str(due_date)
+            # Add to history
+            add_to_chat_history(user_email, session_id, "assistant", final_response)
             
-            task_data.append({
-                "id": task['id'],
-                "title": task['title'],
-                "description": task.get('description', ''),
-                "due_date": due_date,
-                "priority": task.get('priority', 'medium'),
-                "tags": tags_list,
-                "is_completed": task.get('is_completed', False),
-                "recurrence_rule": task.get('recurrence_rule', ''),
-                "assigned_to": task.get('assigned_to', ''),
-                "assigned_to_name": user_name_map.get(task.get('assigned_to', ''), ''),
-                "assigned_by": task.get('assigned_by', ''),
-                "assigned_by_name": user_name_map.get(task.get('assigned_by', ''), ''),
-                "user_email": current_user_email,
-                "acknowledgments": []
-            })
-        
-        target_name = user_name_map.get(selected_email, selected_email.split('@')[0])
-        
-        return jsonify({
-            "success": True,
-            "tasks": task_data,
-            "target_name": target_name,
-            "task_count": len(task_data)
-        })
-        
+            return ChatResponse(
+                response=final_response,
+                session_id=session_id
+            )
+    
     except Exception as e:
-        logging.error(f"[Filter Tasks] Error: {e}")
-        import traceback
-        traceback.print_exc()
-        return jsonify({"error": str(e)}), 500
+        logger.error(f"❌ Error in chat endpoint: {e}")
+        logger.error(traceback.format_exc())
+        raise HTTPException(status_code=500, detail=str(e))
 
-@app.route('/api/user-selection-assign', methods=['POST'])
-def user_selection_assign():
-    """API xử lý chọn user để giao việc"""
+@app.post("/clear-session")
+async def clear_session(user_email: str, session_id: str):
+    """Clear a specific session"""
+    session_key = f"{user_email}:{session_id}"
+    
+    if session_key in USER_SESSIONS:
+        del USER_SESSIONS[session_key]
+    
+    if session_key in USER_CHAT_HISTORIES:
+        del USER_CHAT_HISTORIES[session_key]
+    
+    return {"status": "ok", "message": f"Session {session_id} cleared"}
+
+@app.get("/sessions/{user_email}")
+async def get_user_sessions(user_email: str):
+    """Get all sessions for a user"""
+    user_email = user_email.lower().strip()
+    sessions = [
+        {
+            "session_id": session["session_id"],
+            "created_at": session["created_at"],
+            "message_count": len(get_chat_history(user_email, session["session_id"]))
+        }
+        for key, session in USER_SESSIONS.items()
+        if key.startswith(f"{user_email}:")
+    ]
+    
+    return {"user_email": user_email, "sessions": sessions}
+
+class ConfirmUserSelectionRequest(BaseModel):
+    selected_emails: str
+    user_names: str
+
+@app.post("/api/confirm-user-selection")
+async def confirm_user_selection(request: ConfirmUserSelectionRequest):
+    """
+    Xử lý khi user xác nhận chọn người nhận task.
+    Lưu thông tin vào memory để tool tao_cong_viec sử dụng.
+    """
     try:
-        data = request.json
-        selected_emails = data.get('selected_emails', [])
-        context = data.get('context', 'task')
+        logger.info(f"[API] User selection confirmed: {request.selected_emails}")
         
-        if not selected_emails:
-            return jsonify({"error": "No users selected"}), 400
-        
-        # Store in global variable or session (simplified for now)
-        # In production, use proper session management
-        print(f"[User Selection Assign] Selected: {selected_emails}, Context: {context}")
-        
-        # TODO: Trigger task creation with selected users
+        # TODO: Store selected emails in session or trigger task creation
         # For now, just return success
-        return jsonify({
+        
+        return {
             "success": True,
-            "message": f"Đã chọn {len(selected_emails)} user",
-            "selected_emails": selected_emails
-        })
-        
+            "message": f"✅ Đã chọn: {request.user_names}",
+            "selected_emails": request.selected_emails
+        }
     except Exception as e:
-        import traceback
-        traceback.print_exc()
-        return jsonify({"error": str(e)}), 500
+        logger.error(f"❌ Error confirming user selection: {e}")
+        raise HTTPException(status_code=500, detail=str(e))
 
-@app.route('/api/user-selection-filter', methods=['POST'])
-def user_selection_filter():
-    """API xử lý chọn user để xem công việc (filter)"""
-    try:
-        data = request.json
-        selected_emails = data.get('selected_emails', [])
-        context = data.get('context', 'filter')
-        
-        if not selected_emails:
-            return jsonify({"error": "No users selected"}), 400
-        
-        print(f"[User Selection Filter] Selected: {selected_emails}, Context: {context}")
-        
-        # Get tasks for selected users
-        import sys
-        import os
-        sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-        import task_manager as tm
-        
-        # Get current user from session (simplified - in production use proper auth)
-        # For now, we'll need to pass user_email from frontend
-        user_email = data.get('current_user_email')
-        
-        if not user_email:
-            return jsonify({"error": "Missing current_user_email"}), 400
-        
-        # Get tasks for all selected users
-        all_tasks = []
-        for email in selected_emails:
-            tasks = tm.get_tasks(
-                user_email=None,
-                assigned_to=email,
-                status=None
-            )
-            # Filter: only tasks created by current user
-            filtered = [t for t in tasks if t.get('assigned_by') == user_email]
-            all_tasks.extend(filtered)
-        
-        return jsonify({
-            "success": True,
-            "tasks": all_tasks,
-            "selected_count": len(selected_emails)
-        })
-        
-    except Exception as e:
-        import traceback
-        traceback.print_exc()
-        return jsonify({"error": str(e)}), 500
+# =========================================================
+# MAIN ENTRY POINT
+# =========================================================
 
-if __name__ == '__main__':
-    print("🚀 API Server đang chạy trên http://localhost:8001")
-    print("   - DELETE FILE: POST /api/delete-file")
-    print("   - EDIT FILE:   POST /api/edit-file")
-    print("   - EDIT TASK:   POST /api/edit-task")
-    print("   - DELETE TASK: POST /api/delete-task")
-    print("   - COMPLETE TASK: POST /api/complete-task")
-    print("   - GET USERS:   GET  /api/get-users")
-    print("   - REGISTER FCM TOKEN: POST /api/register-fcm-token")
-    print()
+if __name__ == "__main__":
+    import uvicorn
     
-    # Initialize scheduler
-    init_scheduler()
-    print(f"✅ [API] Server khởi động trên port {API_SERVER_PORT}")
-    print()
+    print("=" * 60)
+    print("🚀 Starting AI Assistant API Server")
+    print("=" * 60)
+    print("📍 Server: http://localhost:8000")
+    print("📚 Docs: http://localhost:8000/docs")
+    print("=" * 60)
     
-    app.run(host='0.0.0.0', port=API_SERVER_PORT, debug=False)
+    uvicorn.run(
+        "api_server:app",
+        host="0.0.0.0",
+        port=8000,
+        reload=True,
+        log_level="info"
+    )

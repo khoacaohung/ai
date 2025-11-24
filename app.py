@@ -1,5 +1,5 @@
 ﻿# app.py
-# (PHIÊN BẢN HOÀN CHỈNH - ĐÃ GỘP VÀ SỬA LỖI)
+# (PHIÊN BẢN HOÀN CHỈNH - Đà GỘP VÀ SỬA LỖI)
 
 import os
 import re
@@ -10,6 +10,7 @@ import html
 import shutil
 import sqlite3 # <-- MỚI: Cho CSDL User
 import traceback
+import logging
 from collections import defaultdict
 from werkzeug.security import generate_password_hash, check_password_hash # <-- MỚI: Băm mật khẩu
 import pandas as pd
@@ -19,7 +20,6 @@ import unidecode
 from langchain_text_splitters import RecursiveCharacterTextSplitter
 # from langchain_chroma import Chroma  # Removed - using PostgreSQL pgvector only
 from langchain_postgres.vectorstores import PGVector
-from langchain_openai import OpenAIEmbeddings
 # from langchain_huggingface import HuggingFaceEmbeddings  # ⚠️ DISABLED: PyTorch conflict
 from langchain_core.prompts import PromptTemplate
 from postgres_utils import get_postgres_connection_string, init_connection_pool, test_connection
@@ -48,6 +48,10 @@ from apscheduler.schedulers.asyncio import AsyncIOScheduler  # pip install apsch
 from apscheduler.triggers.date import DateTrigger
 import pytz  # pip install pytz
 import asyncio
+from docx import Document
+import note_manager  # Module quản lý ghi chú (không dùng cl)
+import file_manager  # Module quản lý file (không dùng cl)
+import reminder_manager as rm  # Module quản lý reminders
 import firebase_admin
 from firebase_admin import credentials, messaging
 from asyncio import Queue
@@ -62,8 +66,19 @@ from langchain_core.prompts import ChatPromptTemplate, MessagesPlaceholder
 from langchain_core.messages import HumanMessage
 from langchain.chains import create_retrieval_chain
 from langchain.chains.combine_documents import create_stuff_documents_chain
+from core_logic import decode_utf8_safe  # 🔧 Fix font tiếng Việt khi dùng embedding
+from embedding_provider import get_embeddings
+from vectorstore_utils import init_pgvector_store
 # ----------------------------------------------------
-
+import io
+import sys
+if sys.platform == "win32":
+    try:
+        sys.stdout = io.TextIOWrapper(sys.stdout.buffer, encoding='utf-8')
+        sys.stderr = io.TextIOWrapper(sys.stderr.buffer, encoding='utf-8')
+    except Exception as e:
+        # Xử lý nếu việc thay đổi encoding không thành công (rất hiếm)
+        print(f"Lỗi khi cấu hình UTF-8: {e}", file=sys.stderr)
 GLOBAL_MESSAGE_QUEUE: Optional[Queue] = None   # "Tổng đài" (chỉ 1)
 ACTIVE_SESSION_QUEUES = {}                     # (SỬA) { user_id_str: [queue1, queue2] }
 POLLER_STARTED = False                         # Cờ để khởi động Tổng đài (1 lần)
@@ -568,7 +583,7 @@ jobstores = {
 }
 print("✅ [APScheduler] Sử dụng PostgreSQL jobstore")
 
-# Theo dõi các “escalating reminders” đang chạy theo từng session
+# Theo dõi các "escalating reminders" đang chạy theo từng session
 ACTIVE_ESCALATIONS = {}  # { internal_session_id: { "repeat_job_id": str, "acked": bool } }
 
 # Theo dõi task notifications đã được acknowledge (để ngừng nhắc lại)
@@ -756,9 +771,10 @@ async def search_users_by_name(name_query: str) -> List[Dict]:
 
 async def ask_user_selection(users: List[Dict], context: str = "task") -> Optional[str]:
     """
-    Hiển thị TaskManagerGrid - unified component với user selection + task grid + filters.
-    Returns: comma-separated emails (e.g., "user1@domain.com,user2@domain.com")
-             or None if cancelled
+    Hiển thị UI chọn người dùng.
+    - context="task": Chọn người để TẠO task mới (chỉ hiển thị danh sách người)
+    - context="filter": Chọn người để XEM tasks của họ (hiển thị cả TaskGrid)
+    Returns: comma-separated emails or None if cancelled
     """
     if not users:
         return None
@@ -766,11 +782,7 @@ async def ask_user_selection(users: List[Dict], context: str = "task") -> Option
     # Get current user email
     user_email = cl.user_session.get("user_email", "")
     
-    # Fetch all tasks created by current user
-    import task_manager as tm
-    all_tasks = tm.get_tasks(user_email)
-    
-    # Convert datetime objects to strings for JSON serialization (both users and tasks)
+    # Convert datetime objects to strings for JSON serialization
     def convert_datetime_to_str(obj):
         """Recursively convert datetime objects to strings in dict"""
         if isinstance(obj, dict):
@@ -783,37 +795,74 @@ async def ask_user_selection(users: List[Dict], context: str = "task") -> Option
             return obj
     
     users_clean = convert_datetime_to_str(users)
-    tasks_clean = convert_datetime_to_str(all_tasks)
     
-    # Send TaskFilterPanel (for user selection) + TaskGrid (with built-in filters)
-    # When user is selected in TaskFilterPanel, it will update TaskGrid's assignedTo filter
-    await cl.Message(
-        content=f"📊 **Quản lý công việc** - Tìm thấy {len(users)} người dùng và {len(all_tasks)} công việc",
-        elements=[
-            cl.CustomElement(
-                name="TaskFilterPanel",
-                props={
-                    "users": users_clean,
-                    "userEmail": user_email,
-                    "targetId": "taskgrid-main",  # ID to communicate with TaskGrid
-                    "preselectedUsers": users_clean  # Auto-select matched users
-                }
-            ),
-            cl.CustomElement(
-                name="TaskGrid",
-                props={
-                    "id": "taskgrid-main",
-                    "title": f"📋 Danh sách công việc ({len(all_tasks)})",
-                    "tasks": tasks_clean,
-                    "stats": {},
-                    "showFilters": True  # Show filters by default when called from user selection
-                }
+    # CASE 1: Chọn người để TẠO task mới (context="task")
+    if context == "task":
+        # Tạo Actions cho từng user
+        actions = []
+        for user in users_clean:
+            user_name = user.get('name') or user.get('email', '').split('@')[0]
+            actions.append(
+                cl.Action(
+                    name="select_user",
+                    value=user.get('email'),
+                    payload={"email": user.get('email'), "context": "task"},
+                    label=f"✓ {user_name}"
+                )
             )
-        ]
-    ).send()
+        
+        # Chỉ hiển thị danh sách người, KHÔNG hiển thị tasks hiện có
+        await cl.Message(
+            content=f"👥 **Chọn người nhận công việc** - Tìm thấy {len(users)} người",
+            actions=actions,
+            elements=[
+                cl.CustomElement(
+                    name="TaskFilterPanel",
+                    props={
+                        "users": users_clean,
+                        "userEmail": user_email,
+                        "targetId": "taskgrid-main",
+                        "preselectedUsers": users_clean if len(users_clean) == 1 else [],
+                        "context": "task"  # Thêm context để hiển thị nút xác nhận
+                    }
+                )
+            ]
+        ).send()
+        return None
     
-    return None
-
+    # CASE 2: Chọn người để XEM tasks (context="filter")
+    else:
+        # Hiển thị cả TaskGrid với tasks hiện có
+        import task_manager as tm
+        all_tasks = tm.get_tasks(user_email)
+        tasks_clean = convert_datetime_to_str(all_tasks)
+        
+        await cl.Message(
+            content=f"📊 **Quản lý công việc** - Tìm thấy {len(users)} người dùng và {len(all_tasks)} công việc",
+            elements=[
+                cl.CustomElement(
+                    name="TaskFilterPanel",
+                    props={
+                        "users": users_clean,
+                        "userEmail": user_email,
+                        "targetId": "taskgrid-main",
+                        "preselectedUsers": users_clean if len(users_clean) == 1 else [],
+                        "context": "filter"  # Context xem tasks
+                    }
+                ),
+                cl.CustomElement(
+                    name="TaskGrid",
+                    props={
+                        "id": "taskgrid-main",
+                        "title": f"📋 Danh sách công việc ({len(all_tasks)})",
+                        "tasks": tasks_clean,
+                        "stats": {},
+                        "showFilters": True
+                    }
+                )
+            ]
+        ).send()
+        return None
 
 def _vectorstore_query(vectorstore: Any, query_embeddings: list, n_results: int, where: dict = None, where_document: dict = None, include: list = None):
     """
@@ -897,10 +946,24 @@ def _vectorstore_get(vectorstore: Any, where: dict = None, where_document: dict 
                 result_docs = []
                 result_metas = []
                 
-                for doc in docs:
-                    result_ids.append(doc.metadata.get("id", doc.metadata.get("chroma_id", "")))
+                for i, doc in enumerate(docs):
+                    # DEBUG: Xem metadata structure
+                    if i == 0:
+                        print(f"[DEBUG _vectorstore_get] First doc metadata keys: {list(doc.metadata.keys())}")
+                        print(f"[DEBUG _vectorstore_get] First doc metadata: {doc.metadata}")
+                    
+                    # Try different ID keys
+                    doc_id = (doc.metadata.get("id") or 
+                             doc.metadata.get("chroma_id") or 
+                             doc.metadata.get("uuid") or
+                             doc.metadata.get("doc_id") or
+                             getattr(doc, 'id', ""))
+                    
+                    result_ids.append(doc_id)
                     result_docs.append(doc.page_content)
                     result_metas.append(doc.metadata)
+                
+                print(f"[DEBUG _vectorstore_get] Returning {len(result_ids)} docs, first 3 IDs: {result_ids[:3]}")
                 
                 return {
                     "ids": result_ids,
@@ -1045,7 +1108,7 @@ def get_user_by_email(email: str) -> Optional[dict]:
         conn.close()
         return dict(user) if user else None
     except Exception as e:
-        print(f"[Auth] Lỗi get_user_by_email: {e}")
+        print(f"[Auth] Lá»—i get_user_by_email: {e}")
         return None
     
 # (THAY THẾ HÀM NÀY - khoảng dòng 172)
@@ -1169,16 +1232,22 @@ async def on_start_after_login():
     if _SHARED_VECTORSTORE_CL is None:
         print("[Shared DB] Đang khởi tạo Shared VectorStore lần đầu...")
         try:
-            # PostgreSQL VectorStore với pgvector extension (hiệu suất tối ưu)
-            connection_string = get_postgres_connection_string()
-            _SHARED_VECTORSTORE_CL = PGVector(
-                connection=connection_string,
+            _SHARED_VECTORSTORE_CL, migration_info = init_pgvector_store(
                 embeddings=embeddings,
                 collection_name=_PGVECTOR_COLLECTION_NAME,
                 use_jsonb=True,
-                pre_delete_collection=False,  # Giữ collection cũ
+                pre_delete_collection=False,
             )
-            print(f"✅ [PostgreSQL] Shared VectorStore đã khởi tạo (pgvector extension enabled)")
+            if migration_info.get("migrated"):
+                restored = migration_info.get("restored", 0)
+                old_dim = migration_info.get("old_dim")
+                new_dim = migration_info.get("new_dim")
+                print(
+                    f"✅ [PostgreSQL] Đã migrate collection '{_PGVECTOR_COLLECTION_NAME}' "
+                    f"từ {old_dim}d sang {new_dim}d (re-embed {restored} docs)."
+                )
+            else:
+                print("✅ [PostgreSQL] Shared VectorStore đã khởi tạo (pgvector extension enabled)")
         except Exception as e:
             print(f"❌ [PostgreSQL] Lỗi khởi tạo VectorStore: {e}")
             raise  # Không fallback, bắt buộc dùng PostgreSQL
@@ -1189,6 +1258,7 @@ async def on_start_after_login():
     cl.user_session.set("vectorstore", _SHARED_VECTORSTORE_CL)
     retriever = _SHARED_VECTORSTORE_CL.as_retriever(search_kwargs={"k": 100})
     cl.user_session.set("retriever", retriever)
+    cl.user_session.set("embeddings", embeddings)
     
     print(f"✅ VectorStore cho user '{user_email}' đã sẵn sàng (mode=Similarity K=100)")
     
@@ -1516,7 +1586,7 @@ def authenticate_user(email: str, password: str) -> Optional[dict]:
         return None
         
     except Exception as e:
-        print(f"[Auth] Lỗi authenticate_user: {e}")
+        print(f"[Auth] Lá»—i authenticate_user: {e}")
         return None
     
     
@@ -1530,7 +1600,7 @@ def _get_note_by_id_db(vectorstore: Any, doc_id: str) -> Optional[str]:
             ids=[doc_id],
             include=["documents"]
         )
-        docs = result.get("documents", [])
+        docs = decode_utf8_safe(result.get("documents", []))
         if docs:
             return docs[0]
         return None
@@ -1591,8 +1661,8 @@ def _delete_note_by_content_db(
         )
         
         ids_to_process = results.get("ids", [[]])[0]
-        docs_to_process = results.get("documents", [[]])[0]
-        
+        docs_to_process = decode_utf8_safe(results.get("documents", [[]])[0])
+
         if not ids_to_process:
             return [] if dry_run else 0
             
@@ -1686,142 +1756,29 @@ def _find_tasks_by_title_db(user_email: str, title_query: str) -> List[dict]:
 
 def _find_reminders_by_text_db(text_query: str) -> List[dict]:
     """(MỚI) (SYNC) Chỉ TÌM (không xóa) các job trong Scheduler."""
-    
-    if not SCHEDULER:
-        return []
-        
-    found = []
-    try:
-        jobs = SCHEDULER.get_jobs()
-        for job in jobs:
-            try:
-                job_text = job.args[1]
-                
-                # --- 🚀 BẮT ĐẦU SỬA LỖI (Accent-insensitive) 🚀 ---
-                # Chuyển cả hai về không dấu, chữ thường
-                safe_query = unidecode.unidecode(text_query).lower()
-                safe_job_text = unidecode.unidecode(job_text).lower()
-                
-                if safe_query in safe_job_text:
-                # --- 🚀 KẾT THÚC SỬA LỖI 🚀 ---
-                    found.append({"id": job.id, "text": job_text})
-            except (IndexError, TypeError):
-                continue
-    except Exception as e:
-        print(f"❌ Lỗi _find_reminders_by_text_db: {e}")
-
-    return found
+    return rm.find_reminders_by_text(SCHEDULER, text_query)
 
 def _find_files_by_name_db(vectorstore: Any, name_query: str) -> List[dict]:
     """
-    (OPTIMIZATION V2 - NHANH HƠN 5-10 LẦN)
-    Tìm file/image bằng cách:
-    1. Lấy TẤT CẢ file từ Chroma (1 query duy nhất - NHANH)
-    2. Lọc bằng Python (không gọi LLM - NHANH)
-    3. Sắp xếp theo timestamp
+    WRAPPER: Gọi file_manager.search_files_by_name (OPTIMIZED)
+    Giữ lại để backward compatibility với code cũ
     """
     try:
         user_email = cl.user_session.get("user_email", "unknown")
+        embeddings = cl.user_session.get("embeddings")
+        llm = cl.user_session.get("llm_logic")
         
-        # BƯỚC 1: Lấy tất cả file (1 query) - NHANH + FILTER theo user_id
-        data = _vectorstore_get(vectorstore, 
-            where={
-                "$and": [
-                    {"user_id": user_email},
-                    {"file_type": {"$ne": "text"}}
-                ]
-            },
-            include=["metadatas"]  # Không cần documents để tiết kiệm băng thông
+        # Gọi module file_manager (đã tối ưu - nhanh hơn 5-10 lần)
+        found_sorted = file_manager.search_files_by_name(
+            vectorstore=vectorstore,
+            embeddings=embeddings,
+            llm=llm,
+            name_query=name_query,
+            user_id=user_email,
+            max_results=20
         )
         
-        ids = data.get("ids", [])
-        metadatas = data.get("metadatas", [])
-        
-        if not ids:
-            print(f"[FileFinder OPTIMIZED] Không tìm thấy file nào trong DB")
-            return []
-        
-        # BƯỚC 2: Chuẩn bị query (không dấu, lowercase, tách từ)
-        safe_query_words = set(unidecode.unidecode(name_query).lower().split())
-        if not safe_query_words:
-            return []
-        
-        # BƯỚC 3: Lọc bằng Python (NHANH - không gọi LLM)
-        found = []
-        for doc_id, metadata in zip(ids, metadatas):
-            if not metadata:
-                continue
-                
-            content = metadata.get("original_content", "")
-            if not content:
-                continue
-            
-            # Parse nhanh bằng regex
-            name_match = re.search(r"name=([^|]+)", content)
-            note_match = re.search(r"note=([^|]+)", content)
-            path_match = re.search(r"path=([^|]+)", content)
-            
-            if not path_match:
-                continue
-            
-            file_name = name_match.group(1).strip() if name_match else ""
-            user_note = note_match.group(1).strip() if note_match else ""
-            
-            # Gộp tên + ghi chú (không dấu, lowercase)
-            searchable_text = unidecode.unidecode(f"{file_name} {user_note}").lower()
-            searchable_words = set(searchable_text.split())
-            
-            # Kiểm tra: TẤT CẢ query words phải có trong (tên + ghi chú)
-            if safe_query_words.issubset(searchable_words):
-                file_path = path_match.group(1).strip()
-                saved_name = os.path.basename(file_path)
-                file_type_str = metadata.get("file_type", "file")
-                ts_str = metadata.get("timestamp", "1970-01-01T00:00:00+00:00")
-                
-                type_tag = f"[{file_type_str.upper()}]"
-                if file_type_str == "image":
-                    type_tag = "[IMAGE]"
-                
-                found.append({
-                    "doc_id": doc_id,
-                    "file_path": file_path,
-                    "saved_name": saved_name,
-                    "original_name": file_name,
-                    "note": user_note,
-                    "type": type_tag,
-                    "timestamp_str": ts_str
-                })
-        
-        # BƯỚC 4: Sắp xếp (mới -> cũ)
-        found_sorted = sorted(found, key=lambda x: x["timestamp_str"], reverse=True)
-        
-        # --- BƯỚC 5: LLM SMART FILTER (Lọc chính xác) ---
-        if len(found_sorted) > 1:
-            # Chỉ dùng LLM khi có nhiều hơn 1 kết quả
-            llm = cl.user_session.get("llm_logic")
-            if llm:
-                try:
-                    # Chuẩn bị candidates cho LLM filter
-                    candidates_for_llm = [
-                        {
-                            "id": item["doc_id"],
-                            "name": item["original_name"],
-                            "note": item["note"]
-                        }
-                        for item in found_sorted
-                    ]
-                    
-                    filtered_candidates = _llm_filter_for_selection(llm, name_query, candidates_for_llm)
-                    
-                    # Map kết quả LLM trả về với found_sorted
-                    filtered_ids = {item["id"] for item in filtered_candidates}
-                    found_sorted = [item for item in found_sorted if item["doc_id"] in filtered_ids]
-                    
-                    print(f"[LLM Filter Selection] Đã lọc -> còn {len(found_sorted)} (Query: '{name_query}')")
-                except Exception as e:
-                    print(f"⚠️ LLM Filter lỗi, dùng kết quả Python: {e}")
-        
-        print(f"[FileFinder OPTIMIZED] Đã lọc {len(ids)} -> còn {len(found_sorted)} (Query: '{name_query}')")
+        print(f"[FileFinder] Tìm thấy {len(found_sorted)} file cho query: '{name_query}'")
         return found_sorted
         
     except Exception as e:
@@ -1834,34 +1791,7 @@ def _find_files_by_name_db(vectorstore: Any, name_query: str) -> List[dict]:
 
 def _delete_reminder_by_text_db(text_query: str) -> int:
     """(SYNC) Tìm và xóa các job trong Scheduler khớp với nội dung."""
-    
-    if not SCHEDULER:
-        return 0
-        
-    deleted_count = 0
-    try:
-        jobs = SCHEDULER.get_jobs()
-        # Cần duyệt qua 1 list cố định vì ta sẽ thay đổi list gốc
-        for job in list(jobs):
-            # Job của chúng ta lưu text trong job.args[1]
-            try:
-                job_text = job.args[1]
-                # So sánh (không phân biệt chữ hoa/thường, khớp một phần)
-                if text_query.lower() in job_text.lower():
-                    # Gọi hàm remove_reminder an toàn (đã có ở dòng 1020)
-                    ok, msg = remove_reminder(job.id, job.args[0])
-                    if ok:
-                        deleted_count += 1
-            except (IndexError, TypeError):
-                # Job này không phải job nhắc nhở (ví dụ: sync_users_job)
-                continue
-                
-    except Exception as e:
-        print(f"❌ Lỗi _delete_reminder_by_text_db: {e}")
-        return 0
-        
-    print(f"[RemDB] Đã xóa {deleted_count} nhắc nhở khớp với: '{text_query}'")
-    return deleted_count
+    return rm.delete_reminder_by_text(SCHEDULER, text_query, remove_reminder)
 def _change_user_password_sync(email: str, new_password: str) -> Tuple[bool, str]:
     """
     (SYNC) Cập nhật mật khẩu (đã băm) cho một user.
@@ -1939,7 +1869,7 @@ def validate_login_token(token: str) -> Optional[dict]:
         conn.close()
         return dict(user) if user else None
     except Exception as e:
-        print(f"[Auth] Lỗi validate_login_token: {e}")
+        print(f"[Auth] Lá»—i validate_login_token: {e}")
         return None
 
 # THAY ĐỔI: Hàm helper sanitize (giữ nguyên)
@@ -2005,7 +1935,7 @@ Context:
 <item index='1'>tôi thich an coc</item>
 
 Output:
-(chuỗi rỗng)
+(chuá»—i rá»—ng)
 """
     
     try:
@@ -2043,7 +1973,7 @@ def _llm_filter_for_selection(
 ) -> List[dict]:
     """(MỚI) Dùng LLM (sync) để lọc KẾT QUẢ TÌM KIẾM (cho file/ảnh)
     dựa trên query của user, giải quyết nhiễu (ví dụ: query '2024'
-    khớp với 'note' của file '2025').
+    khá»›p vá»›i 'note' cá»§a file '2025').
     """
     if not candidates:
         return []
@@ -2131,62 +2061,41 @@ def _find_notes_for_deletion(
     content_query: str
 ) -> List[dict]:
     """
-    (SỬA TÊN) Nhiệm vụ: Chỉ TÌM (không xóa).
-    B1: Vector Search (Tìm gần giống).
-    B2: Lọc rác (Python).
-    B3: Dùng LLM lọc thông minh.
-    Trả về: List[dict] (ví dụ: [{"id": "abc", "doc": "..."}])
+    WRAPPER: Gọi note_manager.find_notes_by_content
+    Chuyển đổi format từ note_manager về format cũ để tương thích
     """
     try:
-        # --- BƯỚC 1: TÌM GẦN GIỐNG (VECTOR SEARCH) ---
-        query_vector = embeddings.embed_query(content_query)
-        results = _vectorstore_query(
-            vectorstore,
-            query_embeddings=[query_vector],
-            n_results=20,  # Lấy 20 ứng viên
-            include=["documents"]
+        # Lấy embeddings từ cl.user_session hoặc fallback global
+        embeddings_instance = cl.user_session.get("embeddings") or embeddings
+        
+        # Gọi note_manager (không dùng cl)
+        notes = note_manager.find_notes_by_content(
+            vectorstore=vectorstore,
+            embeddings=embeddings_instance,
+            llm=llm,
+            content_query=content_query,
+            max_results=20
         )
         
-        ids_to_process = results.get("ids", [[]])[0]
-        docs_to_process = results.get("documents", [[]])[0]
+        # DEBUG: Xem cấu trúc của notes
+        print(f"[DEBUG _find_notes_for_deletion] Found {len(notes)} notes")
+        if notes:
+            print(f"[DEBUG _find_notes_for_deletion] First note structure: {notes[0]}")
         
-        if not ids_to_process:
-            return []
-            
-        # --- BƯỚC 2: LỌC BỎ RÁC BẰNG PYTHON (Lọc cơ bản) ---
-        candidate_notes = []
-        for doc_id, content in zip(ids_to_process, docs_to_process):
-            if not content: continue
-            if content.startswith("[FILE]") or \
-               content.startswith("[IMAGE]") or \
-               content.startswith("[REMINDER_") or \
-               content.startswith("[ERROR_PROCESSING_FILE]") or \
-               content.startswith("[FILE_UNSUPPORTED]") or \
-               content.startswith("Trích từ tài liệu:") or \
-               content.startswith("[WEB_LINK]") or \
-               content.startswith("Link video YouTube đã lưu:") or \
-               content.startswith("Link trang web đã lưu:") or \
-               content.startswith("FACT:"):
-                continue
-            candidate_notes.append({"id": doc_id, "doc": content})
-
-        if not candidate_notes:
-            return [] # Không có ứng viên nào
-
-        # --- BƯỚC 3: DÙNG LLM LỌC THÔNG MINH ---
-        filtered_results = _llm_filter_for_deletion(
-            llm, content_query, candidate_notes
-        )
+        # Chuyển đổi format: {"id": ..., "content": ...} -> {"id": ..., "doc": ...}
+        results = [
+            {"id": note.get("id", ""), "doc": note.get("content", "")}
+            for note in notes
+        ]
         
-        if not filtered_results:
-            return [] # LLM đã lọc hết
-
-        # --- BƯỚC 4: TRẢ VỀ DANH SÁCH ỨNG VIÊN ---
-        print(f"[NoteFinder] (LLM): Tìm thấy {len(filtered_results)} ghi chú cho: '{content_query}'")
-        return filtered_results
+        # DEBUG: Xem kết quả sau khi convert
+        if results:
+            print(f"[DEBUG _find_notes_for_deletion] First result after convert: {results[0]}")
+        
+        return results
         
     except Exception as e:
-        print(f"❌ Lỗi _find_notes_for_deletion (LLM):")
+        print(f"❌ Lỗi _find_notes_for_deletion: {e}")
         traceback.print_exc()
         return []
 def _add_task_to_db(
@@ -2393,7 +2302,7 @@ def remove_job_by_id_or_content(scheduler: AsyncIOScheduler, vectorstore: Any, q
                      return _vectorstore_get(vectorstore, where_document={"$contains": regex_pattern})
 
                 existing_docs = _get_doc_ids_sync()
-                ids_to_delete = existing_docs.get("ids", [])
+                ids_to_delete = decode_utf8_safe(existing_docs.get("ids", []))
                 
                 if ids_to_delete:
                     _vectorstore_delete(vectorstore, ids=ids_to_delete)
@@ -2584,7 +2493,7 @@ def _push_task_notification_impl(
     print(f"[TaskPush] Task ID: {task_id} CHƯA hoàn thành. Đang Push...")
     _do_push(internal_session_id, f"Đến hạn công việc: {task_title}")
     
-    # 2.5. Gửi FCM notification cho task
+    # 2.5. Gá»­i FCM notification cho task
     try:
         conn = _get_user_db_conn()
         cursor = conn.cursor()
@@ -2760,7 +2669,7 @@ async def call_llm_to_classify(
     import hashlib
     
     # Tạo cache key từ question (hash để tránh key quá dài)
-    cache_key = hashlib.md5(question.lower().strip().encode()).hexdigest()
+    cache_key = hashlib.md5(question.lower().strip().encode('utf-8')).hexdigest()
     now = time.time()
     
     # Kiểm tra cache
@@ -2768,7 +2677,7 @@ async def call_llm_to_classify(
         cached_data, cached_time = _CLASSIFY_CACHE[cache_key]
         if (now - cached_time) < _CLASSIFY_CACHE_TIMEOUT:
             fact_key, fact_label, core_query = cached_data
-            print(f"[call_llm_to_classify] ⚡ CACHE HIT! Query: '{question[:50]}...' -> Key: '{fact_key}' (skip GPT)")
+            print(f"[call_llm_to_classify] âš¡ CACHE HIT! Query: '{question[:50]}...' -> Key: '{fact_key}' (skip GPT)")
             return fact_key, fact_label, core_query
         else:
             # Cache hết hạn
@@ -2904,28 +2813,7 @@ async def call_llm_to_classify(
 # 🚀 EMBEDDINGS OPTIMIZATION 🚀
 # Fix: Tránh PyTorch circular import bằng cách dùng OpenAI với cache
 
-USE_LOCAL_EMBEDDINGS = os.getenv("USE_LOCAL_EMBEDDINGS", "false").lower() == "true"
-
-if USE_LOCAL_EMBEDDINGS:
-    # ⚠️ LOCAL EMBEDDINGS BỊ LỖI CIRCULAR IMPORT (PyTorch)
-    # Tạm thời disable, sẽ dùng giải pháp khác
-    print("⚠️ [Embeddings] Local embeddings tạm thời disable (PyTorch conflict)")
-    print("🌐 [Embeddings] Fallback sang OpenAI Embeddings với cache")
-    embeddings = OpenAIEmbeddings(
-        api_key=OPENAI_API_KEY,
-        model="text-embedding-3-small",
-        show_progress_bar=False,
-        chunk_size=100  # Batch 100 docs/request để tăng tốc
-    )
-else:
-    print("🌐 [Embeddings] Sử dụng OpenAI Embeddings (API)")
-    embeddings = OpenAIEmbeddings(
-        api_key=OPENAI_API_KEY,
-        model="text-embedding-3-small",
-        show_progress_bar=False,
-        chunk_size=100
-    )
-
+embeddings = get_embeddings()
 # 🚀 PostgreSQL Initialization with pgvector extension
 print("🔌 [PostgreSQL] Kiểm tra kết nối PostgreSQL...")
 try:
@@ -2956,19 +2844,23 @@ def get_shared_vectorstore_retriever() -> Tuple[Any, Any]:
     
     try:
         # 🚀 Khởi tạo PostgreSQL Native VectorStore (KHÔNG CẦN pgvector extension)
-        connection_string = get_postgres_connection_string()
-        
-        _SHARED_VECTORSTORE = PGVector(
-            connection=connection_string,
+        _SHARED_VECTORSTORE, migration_info = init_pgvector_store(
             embeddings=embeddings,
             collection_name=_PGVECTOR_COLLECTION_NAME,
-            use_jsonb=True,  # Sử dụng JSONB cho metadata (tối ưu query)
+            use_jsonb=True,
+            pre_delete_collection=False,
         )
+        
+        if migration_info.get("migrated"):
+            print(
+                f"✅ [PostgreSQL] Đã migrate collection '{_PGVECTOR_COLLECTION_NAME}' "
+                f"từ {migration_info.get('old_dim')}d sang {migration_info.get('new_dim')}d."
+            )
+        print(f"✅ [PostgreSQL] Shared VectorStore đã sẵn sàng (Native collection: {_PGVECTOR_COLLECTION_NAME})")
         
         # Retriever không filter (sẽ filter sau khi query)
         _SHARED_RETRIEVER = _SHARED_VECTORSTORE.as_retriever(search_kwargs={"k": 100})
         
-        print(f"✅ [PostgreSQL] Shared VectorStore đã sẵn sàng (Native collection: {_PGVECTOR_COLLECTION_NAME})")
         return _SHARED_VECTORSTORE, _SHARED_RETRIEVER
         
     except Exception as e:
@@ -3151,44 +3043,35 @@ def _save_file_and_note(
     file_type: str = "file" 
 ) -> Tuple[str, str]:
     """
-    (SỬA LỖI V94 - THÊM TIMESTAMP)
-    (SỬA LỖI V100 - FIX EXTENSION)
+    WRAPPER: Gọi file_manager.upload_file
+    Giữ lại để backward compatibility với code cũ
     """
+    user_email = cl.user_session.get("user_email", "unknown")
     name = original_name or os.path.basename(src_path) or f"file-{uuid.uuid4().hex[:6]}"
     
-    # V100: Lấy extension từ name HOẶC src_path (fallback)
-    ext = os.path.splitext(name)[1]
-    if not ext:  # Nếu name không có ext, lấy từ src_path
-        ext = os.path.splitext(src_path)[1]
+    # Gọi module file_manager
+    result = file_manager.upload_file(
+        vectorstore=vectorstore,
+        embeddings=None,  # Không cần embeddings cho file master
+        src_path=src_path,
+        original_name=name,
+        user_note=user_text,
+        user_id=user_email,
+        fact_key=fact_key,
+        fact_label=fact_label,
+        mime_type="",
+        process_content=False  # Chỉ save metadata, không chunk
+    )
     
-    safe_name = f"{_timestamp()}-{uuid.uuid4().hex[:6]}{ext}"
-    
-    dst = os.path.join(PUBLIC_FILES_DIR, safe_name)
-    shutil.copyfile(src_path, dst)
-    
-    original_content_str = f"[FILE] path={dst} | name={name} | note={user_text.strip() or '(no note)'}"
-    vector_text_str = f"{fact_label} | {name} | {user_text.strip() or '(no note)'}"
-    
-    user_email = cl.user_session.get("user_email", "unknown")
-    
-    metadata = {
-        "user_id": user_email,
-        "fact_key": fact_key, 
-        "fact_label": fact_label, 
-        "file_type": file_type,
-        "original_content": original_content_str, 
-        "entry_type": "file_master",
-        "timestamp": datetime.now(VN_TZ).isoformat() # <-- 🚀 SỬA LỖI V94
-    }
-    
-    vectorstore.add_texts(texts=[vector_text_str], metadatas=[metadata])
-    
-    return dst, name
+    if result["success"]:
+        return result["file_path"], result.get("file_name", name)
+    else:
+        raise Exception(result["message"])
 def _get_text_splitter() -> RecursiveCharacterTextSplitter:
     """Tạo một text splitter tiêu chuẩn."""
     return RecursiveCharacterTextSplitter(
-        chunk_size=1000,
-        chunk_overlap=200,
+        chunk_size=1600,
+        chunk_overlap=80,
         length_function=len,
         is_separator_regex=False,
     )
@@ -3314,11 +3197,11 @@ def dump_all_memory_texts(vectorstore: Any) -> str: # <-- SỬA
     """SỬA ĐỔI: Nhận vectorstore của user."""
     try:
         user_email = cl.user_session.get("user_email", "unknown")
-        raw = _vectorstore_get(vectorstore, 
+        raw = _vectorstore_get(vectorstore,
             where={"user_id": user_email},
             include=["documents"]
         )
-        docs = raw.get("documents", []) or []
+        docs = decode_utf8_safe(raw.get("documents", []) or [])
         if not docs:
             return "📭 Bộ nhớ đang trống. Chưa lưu gì cả."
         return "\n".join([f"{i+1}. {d}" for i, d in enumerate(docs)])
@@ -3330,63 +3213,34 @@ def dump_all_memory_texts(vectorstore: Any) -> str: # <-- SỬA
 
 def list_active_files(vectorstore: Any) -> list[dict]:
     """
-    (OPTIMIZATION V2)
-    Quét ChromaDB lấy file/ảnh (NHANH - chỉ 1 query).
+    WRAPPER: Gọi file_manager.list_user_files
+    Giữ lại để backward compatibility với code cũ
     """
-    out = []
     try:
         user_email = cl.user_session.get("user_email", "unknown")
         
-        # Use wrapper function for PGVector compatibility
-        if hasattr(vectorstore, '_collection'):
-            # ChromaDB API
-            data = _vectorstore_get(vectorstore, 
-                where={
-                    "$and": [
-                        {"user_id": user_email},
-                        {"file_type": {"$ne": "text"}}
-                    ]
-                },
-                include=["metadatas"]
-            )
-            ids = data.get("ids", [])
-            metadatas = data.get("metadatas", [])
-        else:
-            # PGVector - use similarity_search with filter
-            from langchain_postgres.vectorstores import PGVector
-            if isinstance(vectorstore, PGVector):
-                # Get all documents for user (filter by metadata)
-                docs = vectorstore.similarity_search(
-                    "",  # Empty query to get all
-                    k=1000,  # Large limit
-                    filter={"user_id": user_email}
-                )
-                # Filter out text files
-                ids = []
-                metadatas = []
-                for doc in docs:
-                    if doc.metadata.get("file_type") != "text":
-                        ids.append(doc.metadata.get("id", doc.metadata.get("chroma_id", "")))
-                        metadatas.append(doc.metadata)
-            else:
-                raise ValueError(f"Unsupported vectorstore type: {type(vectorstore)}")
+        # Gọi module file_manager
+        files = file_manager.list_user_files(
+            vectorstore=vectorstore,
+            user_id=user_email,
+            file_type=None,  # Lấy tất cả các loại file (image, pdf, excel, word, file)
+            limit=100
+        )
         
-        for doc_id, metadata in zip(ids, metadatas):
-            if not metadata:
-                continue
+        # Convert sang format cũ để tương thích
+        out = []
+        for f in files:
+            metadata = f.get("metadata", {})
+            content = metadata.get("original_content", "")
             
-            content = metadata.get("original_content")
-            if not content:
-                continue
-
-            # Parse nhanh
+            # Parse ná»™i dung
             path_match = re.search(r"path=([^|]+)", content)
             name_match = re.search(r"name=([^|]+)", content)
             note_match = re.search(r"note=([^|]+)", content)
-
+            
             if not path_match:
                 continue
-
+            
             file_path = path_match.group(1).strip()
             file_name = name_match.group(1).strip() if name_match else "unknown"
             user_note = note_match.group(1).strip() if note_match else "(không có)"
@@ -3398,14 +3252,14 @@ def list_active_files(vectorstore: Any) -> list[dict]:
             if file_type_str == "image":
                 type_tag = "[IMAGE]"
             elif file_type_str == "text":
-                continue
+                continue  # Bỏ qua file text
             
             ts_str = metadata.get("timestamp", "1970-01-01T00:00:00+00:00")
             fact_key = metadata.get("fact_key", "other")
             fact_label = metadata.get("fact_label", fact_key.replace("_", " ").title() if fact_key else "Other")
             
             out.append({
-                "doc_id": doc_id,
+                "doc_id": f["id"],
                 "file_path": file_path,
                 "saved_name": saved_name,
                 "original_name": file_name,
@@ -3415,14 +3269,15 @@ def list_active_files(vectorstore: Any) -> list[dict]:
                 "fact_key": fact_key,
                 "fact_label": fact_label
             })
-            
+        
+        # Sắp xếp theo timestamp (mới nhất lên đầu)
+        return sorted(out, key=lambda x: x["timestamp_str"], reverse=True)
+        
     except Exception as e:
-        print(f"[ERROR] Lỗi list_active_files: {e}")
+        print(f"[❌ ERROR] Lỗi list_active_files: {e}")
         import traceback
         traceback.print_exc()
-        
-    # Sắp xếp theo timestamp (mới nhất lên đầu)
-    return sorted(out, key=lambda x: x["timestamp_str"], reverse=True)
+        return []
 
 
 
@@ -3491,13 +3346,13 @@ async def ui_show_all_memory():
     def _get_docs_sync():
         return _vectorstore_get(vectorstore, 
             where={"file_type": "text"},
-            include=["documents", "metadatas"]
+            include=["documents", "metadatas", "ids"]  # PHẢI BAO GỒM "ids"!
         )
     
     raw_data = await asyncio.to_thread(_get_docs_sync)
     
-    all_ids = raw_data.get("ids", [])
-    all_docs = raw_data.get("documents", [])
+    all_ids = decode_utf8_safe(raw_data.get("ids", []))
+    all_docs = decode_utf8_safe(raw_data.get("documents", []))
     all_metadatas = raw_data.get("metadatas", [])
     
     # DEBUG: Gửi message để thấy log
@@ -3556,12 +3411,21 @@ async def ui_show_all_memory():
         
         notes_found += 1
         
-        # (Phần UI (Popup) giữ nguyên)
-        msg = cl.Message(content="") 
+        # Hiển thị nội dung trước
+        if len(content) > 150 or "\n" in content:
+            summary = "• " + (content.split('\n', 1)[0] or content).strip()[:150] + "..."
+            display_content = summary
+        else:
+            display_content = f"• {content}"
+        
+        # Tạo message
+        msg = cl.Message(content=display_content)
+        
+        # Tạo actions (KHÔNG dùng msg.id vì chưa có giá trị)
         actions = [
             cl.Action(
                 name="delete_note", 
-                payload={"doc_id": doc_id, "message_id": msg.id},
+                payload={"doc_id": doc_id},  # Chỉ cần doc_id
                 label="🗑️ Xóa"
             )
         ]
@@ -3577,9 +3441,8 @@ async def ui_show_all_memory():
                 )
             )
         
+        # Thêm nút xem chi tiết nếu nội dung dài
         if len(content) > 150 or "\n" in content:
-            summary = "• " + (content.split('\n', 1)[0] or content).strip()[:150] + "..."
-            msg.content = summary
             actions.append(
                 cl.Action(
                     name="show_note_detail", 
@@ -3587,8 +3450,6 @@ async def ui_show_all_memory():
                     label="📄 Xem chi tiết"
                 )
             )
-        else:
-            msg.content = f"• {content}"
         
         msg.actions = actions
         await msg.send()
@@ -3796,113 +3657,30 @@ def _fmt_dt(dt):
         return str(dt)
 
 def _job_kind(job_id: str, trigger) -> str:
-    if job_id.startswith("reminder-cron-"):
-        return "cron (tuần/tháng/ngày)"
-    if job_id.startswith("first-"):
-        return "một lần (leo thang)"
-    if job_id.startswith("repeat-"):
-        return "lặp (leo thang 5s)"
-    if job_id.startswith("reminder-"):
-        t = trigger.__class__.__name__.lower()
-        if "interval" in t: return "lặp theo khoảng"
-        if "date" in t:     return "một lần"
-    return trigger.__class__.__name__
+    """Wrapper for reminder_manager.get_job_kind"""
+    return rm.get_job_kind(job_id, trigger)
 
 def list_active_reminders() -> list[dict]:
-    out = []
-    try:
-        if not SCHEDULER:
-            ensure_scheduler()
-            if not SCHEDULER:
-                 return []
-        jobs = SCHEDULER.get_jobs()
-    except Exception as e:
-        print(f"[REM] get_jobs error: {e}")
-        jobs = []
-    for job in jobs:
-        jid = job.id or ""
-        
-        # --- 🚀 BẮT ĐẦU SỬA LỖI (THÊM BỘ LỌC NÀY) 🚀 ---
-        # Bỏ qua các job hệ thống (sync) và job của checklist (taskpush)
-        if jid.startswith("sync_users_job") or \
-           jid.startswith("taskpush-") or \
-           jid.startswith("temp-"):
-            continue
-        # --- 🚀 KẾT THÚC SỬA LỖI 🚀 ---
-            
-        trig = job.trigger
-        kind = _job_kind(jid, trig)
-        sess = None; text = ""
-        try:
-            args = job.args or []
-            if len(args) >= 2:
-                sess = args[0]
-                text = args[1]
-        except Exception:
-            pass
-
-        esc_active = False
-        if sess and sess in ACTIVE_ESCALATIONS:
-            esc_active = not ACTIVE_ESCALATIONS[sess].get("acked", False)
-
-        out.append({
-            "id": jid,
-            "kind": kind,
-            "next_run": _fmt_dt(job.next_run_time) if job.next_run_time else None,
-            "text": text,
-            "session_id": sess,
-            "escalation_active": esc_active,
-        })
-    return sorted(out, key=lambda x: (x["text"], x["kind"], x["next_run"] or ""))
+    """Wrapper for reminder_manager.list_active_reminders"""
+    if not SCHEDULER:
+        ensure_scheduler()
+    return rm.list_active_reminders(SCHEDULER, ACTIVE_ESCALATIONS, _job_kind, _fmt_dt)
 
 def remove_reminder(job_id: str, session_id: Union[str, None] = None) -> Tuple[bool, str]:
     """Hủy 1 job theo id. Nếu có session_id: tắt luôn leo thang."""
-    try:
-        if SCHEDULER:
-            SCHEDULER.remove_job(job_id)
-        msg = f"🗑️ Đã xóa lịch: {job_id}"
-        if session_id:
-            try:
-                _cancel_escalation(session_id)
-                msg += " • (đã tắt leo thang nếu đang bật)"
-            except Exception as e:
-                msg += f" • (tắt leo thang lỗi: {e})"
-        return True, msg
-    except Exception as e:
-        return False, f"❌ Không xóa được {job_id}: {e}"
+    return rm.remove_reminder(SCHEDULER, job_id, session_id, _cancel_escalation)
 
 def _sanitize_filename(text: str) -> str:
     """Biến một chuỗi bất kỳ thành tên file an toàn."""
-    if not text:
-        return "empty"
-    text = text[:60]
-    text = re.sub(r'[\\/*?:"<>|]', "", text)
-    text = re.sub(r"[\s\n\t]+", "_", text).strip('_')
-    try:
-        import unidecode
-        text = unidecode.unidecode(text)
-    except ImportError:
-        pass
-    return text or "sanitized"
+    return rm.sanitize_filename(text)
 
 # --- Helper: Parse thời gian ---
-VN_DOW = {
-    "thứ 2": "mon", "thu 2": "mon", "thứ hai": "mon", "thu hai": "mon", "t2": "mon",
-    "thứ 3": "tue", "thu 3": "tue", "thứ ba": "tue",  "thu ba": "tue",  "t3": "tue",
-    "thứ 4": "wed", "thu 4": "wed", "thứ tư": "wed",  "thu tu": "wed",  "t4": "wed",
-    "thứ 5": "thu", "thu 5": "thu", "thứ năm": "thu", "thu nam": "thu", "t5": "thu",
-    "thứ 6": "fri", "thu 6": "fri", "thứ sáu": "fri", "thu sau": "fri", "t6": "fri",
-    "thứ 7": "sat", "thu 7": "sat", "thứ bảy": "sat", "thu bay": "sat", "t7": "sat",
-    "chủ nhật": "sun", "chu nhat": "sun", "cn": "sun",
-}
+# VN_DOW moved to reminder_manager.py
+VN_DOW = rm.VN_DOW
 
 def _parse_hm(txt: str) -> tuple[int, int]:
     """Rút hour:minute từ chuỗi (8h, 08:30, 8h30, 20h05...). Mặc định 08:00."""
-    txt = txt.strip()
-    m = re.search(r"(\d{1,2})[:hH](\d{2})", txt)
-    if m:
-        hh = int(m.group(1)); mm = int(m.group(2))
-        return max(0, min(23, hh)), max(0, min(59, mm))
+    return rm.parse_hour_minute(txt)
     m = re.search(r"\b(\d{1,2})h\b", txt)
     if m:
         hh = int(m.group(1)); return max(0, min(23, hh)), 0
@@ -4172,7 +3950,7 @@ def _do_push_impl(user_id_str: str, noti_text: str):
     except Exception as e:
         print(f"[Push] ❌ Lỗi: {e}")
 
-    # 1.5. Gửi Firebase Cloud Messaging (FCM) notification
+    # 1.5. Gá»­i Firebase Cloud Messaging (FCM) notification
     try:
         # Lấy FCM tokens của user từ database
         conn = _get_user_db_conn()
@@ -4196,7 +3974,7 @@ def _do_push_impl(user_id_str: str, noti_text: str):
                 tokens=tokens
             )
             
-            # Gửi notification
+            # Gá»­i notification
             response = messaging.send_multicast(message)
             print(f"[Push] 🔥 FCM sent: {response.success_count}/{len(tokens)} success, {response.failure_count} failed")
             
@@ -4244,18 +4022,18 @@ async def _on_delete_note(action: cl.Action):
         await cl.Message(content="❌ Lỗi: Không tìm thấy vectorstore.").send()
         return
 
-    doc_id = action.payload.get("doc_id")
-    message_id = action.payload.get("message_id") # <-- LẤY ID TIN NHẮN
+    # DEBUG: In ra toàn bộ payload
+    print(f"[DEBUG delete_note] Full payload: {action.payload}")
+    
+    doc_id = action.payload.get("doc_id") if action.payload else None
     
     if not doc_id:
-        await cl.Message(content="❌ Lỗi: Không nhận được doc_id.").send()
+        await cl.Message(content=f"❌ Lỗi: Không nhận được doc_id. Payload: {action.payload}").send()
         return
 
     try:
         # Dùng to_thread để xóa (I/O)
         await asyncio.to_thread(_vectorstore_delete, vectorstore, ids=[doc_id])
-        # Note: Chainlit không hỗ trợ xóa message đã gửi
-        # Chỉ gửi thông báo xác nhận
         await cl.Message(content=f"✅ Đã xóa ghi chú: {doc_id}").send()
 
     except Exception as e:
@@ -4357,7 +4135,7 @@ async def _on_show_chunks_debug(action: cl.Action):
             await cl.Message(content=f"❌ Không tìm thấy document ID: {doc_id}").send()
             return
             
-        parent_meta = parent_data["metadatas"][0]
+        parent_meta = decode_utf8_safe(parent_data["metadatas"][0])
         parent_id = parent_meta.get("parent_id")
         entry_type = parent_meta.get("entry_type", "N/A")
         
@@ -4423,7 +4201,7 @@ async def display_interactive_list(where_clause: dict, title: str):
     
     user_email = cl.user_session.get("user_email", "unknown")
     
-    # Gộp filter user_id với where_clause
+    # Gá»™p filter user_id vá»›i where_clause
     if where_clause:
         combined_where = {
             "$and": [
@@ -4443,11 +4221,11 @@ async def display_interactive_list(where_clause: dict, title: str):
             include=["documents", "metadatas"] 
         )
         if results is None: results = {}
-        
+
         ids = results.get("ids", [])
-        docs = results.get("documents", [])
-        metadatas = results.get("metadatas", [])
-        
+        docs = decode_utf8_safe(results.get("documents", []))
+        metadatas = decode_utf8_safe(results.get("metadatas", []))
+
         if not ids:
             await cl.Message(content="📭 Không tìm thấy mục nào khớp với bộ lọc này.").send()
             return 0
@@ -4581,7 +4359,7 @@ async def display_interactive_list(where_clause: dict, title: str):
                         edit_action
                     ]
                 except Exception as e_file:
-                    msg.content = f"Lỗi parse file: {e_file}"
+                    msg.content = f"Lá»—i parse file: {e_file}"
             
             # Gửi tin nhắn file/image
             msg.actions = actions
@@ -4668,14 +4446,21 @@ async def ui_show_all_memory():
     def _get_docs_sync():
         return _vectorstore_get(vectorstore, 
             where={"file_type": "text"},
-            include=["documents", "metadatas"]
+            include=["documents", "metadatas", "ids"]  # PHẢI BAO GỒM "ids"!
         )
     
     raw_data = await asyncio.to_thread(_get_docs_sync)
     
-    all_ids = raw_data.get("ids", [])
-    all_docs = raw_data.get("documents", [])
+    all_ids = decode_utf8_safe(raw_data.get("ids", []))
+    all_docs = decode_utf8_safe(raw_data.get("documents", []))
     all_metadatas = raw_data.get("metadatas", [])
+    
+    # DEBUG: Kiểm tra ids
+    print(f"[DEBUG ui_show_all_memory] Retrieved {len(all_ids)} ids, {len(all_docs)} docs, {len(all_metadatas)} metadatas")
+    if all_ids:
+        print(f"[DEBUG ui_show_all_memory] First 3 ids: {all_ids[:3]}")
+    else:
+        print(f"[DEBUG ui_show_all_memory] ⚠️ WARNING: No IDs returned!")
     
     # Lọc bỏ chunks (kiểm tra cả metadata và content)
     ids, docs, metadatas = [], [], []
@@ -4709,6 +4494,9 @@ async def ui_show_all_memory():
         sorted_results = list(zip(ids, docs, metadatas))
     
     for doc_id, content, metadata in sorted_results:
+        # DEBUG: Kiểm tra doc_id
+        print(f"[DEBUG ui_show_all_memory] doc_id='{doc_id}' (type: {type(doc_id)}), content preview: {content[:50] if content else 'EMPTY'}...")
+        
         if not content: continue
         
         # --- BỘ LỌC ĐẦY ĐỦ ---
@@ -4719,9 +4507,12 @@ async def ui_show_all_memory():
            content.startswith("[FILE_UNSUPPORTED]") or \
            content.startswith("Trích từ tài liệu:") or \
            content.startswith("FACT:"):
+            print(f"[DEBUG ui_show_all_memory] Filtered out: {content[:50]}...")
             continue
         
         notes_found += 1
+        
+        print(f"[DEBUG ui_show_all_memory] Creating action with doc_id='{doc_id}'")
         
         # --- SỬA LỖI UI (DÙNG POPUP) ---
         
@@ -4732,7 +4523,7 @@ async def ui_show_all_memory():
         actions = [
             cl.Action(
                 name="delete_note", 
-                payload={"doc_id": doc_id, "message_id": msg.id},
+                payload={"doc_id": str(doc_id)},  # Ensure string
                 label="🗑️ Xóa"
             )
         ]
@@ -5458,13 +5249,13 @@ def _get_detail_field(data: dict, key: str):
     val = data.get(key)
     if val: return val
     
-    # 2. Thử trong 'data'
+    # 2. Thá»­ trong 'data'
     data_nested = data.get("data")
     if data_nested and isinstance(data_nested, dict):
         val = data_nested.get(key)
         if val: return val
 
-    # 3. Thử trong 'message'
+    # 3. Thá»­ trong 'message'
     msg_nested = data.get("message")
     if msg_nested and isinstance(msg_nested, dict):
         val = msg_nested.get(key)
@@ -5869,7 +5660,6 @@ class DatLichSchema(BaseModel):
 
 class LuuThongTinSchema(BaseModel):
     noi_dung: str = Field(..., description="Nội dung thông tin (văn bản) cần lưu trữ. KHÔNG dùng cho URL hoặc website.")
-    
     
 class DoiMatKhauSchema(BaseModel):
     email: str = Field(..., description="Email của user cần đổi mật khẩu")
@@ -6447,7 +6237,7 @@ class XoaGhiChuSchema(BaseModel):
 async def xoa_ghi_chu(noi_dung_ghi_chu: str) -> str:
     """
     (LOGIC MỚI) Tìm và HIỂN THỊ TẤT CẢ ghi chú khớp
-    (dùng LLM filter) với nút xóa riêng cho từng mục.
+    (dùng note_manager + LLM filter) với nút xóa riêng cho từng mục.
     """
     vectorstore = cl.user_session.get("vectorstore")
     llm = cl.user_session.get("llm_logic") 
@@ -6477,27 +6267,41 @@ async def xoa_ghi_chu(noi_dung_ghi_chu: str) -> str:
     # B3. LẶP VÀ GỬI TỪNG MỤC
     # (Đây là logic giống hệt ui_show_all_memory)
     for item in docs_found:
-        doc_id = item['id']
-        content = item['doc']
+        # DEBUG: Kiểm tra cấu trúc của item
+        print(f"[DEBUG xoa_ghi_chu] Item structure: {item}")
+        print(f"[DEBUG xoa_ghi_chu] Item keys: {item.keys()}")
         
-        # 3a. Tạo tin nhắn (chưa gửi)
-        msg = cl.Message(content="")
+        doc_id = item.get('id', '')
+        content = item.get('doc', '')
         
-        # 3b. Tạo nút Xóa (Trỏ về message_id của chính nó)
+        # DEBUG
+        print(f"[DEBUG xoa_ghi_chu] doc_id='{doc_id}' (type: {type(doc_id)}), content: {content[:50] if content else 'EMPTY'}...")
+        
+        if not doc_id:
+            print(f"[ERROR xoa_ghi_chu] doc_id is empty! Skipping this item.")
+            continue
+        
+        # 3a. Hiển thị nội dung trước
+        if len(content) > 150 or "\n" in content:
+            summary = "• " + (content.split('\n', 1)[0] or content).strip()[:150] + "..."
+            display_content = summary
+        else:
+            display_content = f"• {content}"
+        
+        # 3b. Tạo tin nhắn
+        msg = cl.Message(content=display_content)
+        
+        # 3c. Tạo actions
         actions = [
             cl.Action(
-                name="delete_note", # <-- Gọi callback 'delete_note' đã có
-                payload={"doc_id": doc_id, "message_id": msg.id},
+                name="delete_note",
+                payload={"doc_id": str(doc_id), "message_id": "temp"},  # Ensure doc_id is string
                 label="🗑️ Xóa ghi chú này"
             )
         ]
         
-        # 3c. Hiển thị nội dung (Tóm tắt nếu quá dài)
+        # Thêm nút "Xem chi tiết" nếu nội dung dài
         if len(content) > 150 or "\n" in content:
-            summary = "• " + (content.split('\n', 1)[0] or content).strip()[:150] + "..."
-            msg.content = summary
-            
-            # Thêm nút "Xem chi tiết" (giống ui_show_all_memory)
             actions.append(
                 cl.Action(
                     name="show_note_detail",
@@ -6505,11 +6309,10 @@ async def xoa_ghi_chu(noi_dung_ghi_chu: str) -> str:
                     label="📄 Xem chi tiết"
                 )
             )
-        else:
-            msg.content = f"• {content}"
-
+        
         # 3d. Gán action và gửi
         msg.actions = actions
+        print(f"[DEBUG xoa_ghi_chu] Sending message with doc_id: {doc_id}")
         await msg.send()
         
     # B4. Trả về thông báo cho Agent
@@ -7225,7 +7028,7 @@ Chỉ trả về các tag (1-3 tag), cách nhau bởi dấu phẩy:"""
                     )
                     print(f"[Task Create] Đã gửi notification cho: {assigned_emails}")
                 except Exception as e:
-                    print(f"[Task Create] Lỗi gửi notification: {e}")
+                    print(f"[Task Create] Lá»—i gá»­i notification: {e}")
             
             # 5. Display confirmation
             assigned_info = f"\n👥 Giao cho: {assigned_emails}" if assigned_emails else ""
@@ -7707,7 +7510,7 @@ Chỉ trả về các tag (1-3 tag), cách nhau bởi dấu phẩy:"""
                 # --- 🚀 KẾT THÚC SỬA LỖI V96 🚀 ---
 
                 final_where_doc_for_chroma = None 
-                print(f"[hoi_thong_tin] B5c (Sửa lỗi V96): Passing to Chroma: (Query: '{search_vector_query}', Where: {final_where_for_chroma}, Where_Doc: {final_where_doc_for_chroma})")
+                print(f"[hoi_thong_tin] B5c (Sá»­a lá»—i V96): Passing to Chroma: (Query: '{search_vector_query}', Where: {final_where_for_chroma}, Where_Doc: {final_where_doc_for_chroma})")
                 
                 # --- 🚀 V111: SỬ DỤNG query_vector ĐÃ TÍNH SẴN (nếu có) 🚀 ---
                 if 'query_vector_early' in locals():
@@ -7753,12 +7556,10 @@ Chỉ trả về các tag (1-3 tag), cách nhau bởi dấu phẩy:"""
                     include=["documents", "metadatas"]
                 )
                 perf_times['chroma'] = time.time() - chroma_start
-                
-                docs_goc_content = results.get("documents", [[]])[0] 
-                docs_goc_metadatas = results.get("metadatas", [[]])[0] 
-                ids_goc = results.get("ids", [[]])[0]
-                
-                # --- 🚀 SENTENCE WINDOW RETRIEVAL: Lấy parent khi tìm thấy chunk 🚀 ---
+
+                docs_goc_content = decode_utf8_safe(results.get("documents", [[]])[0])
+                docs_goc_metadatas = decode_utf8_safe(results.get("metadatas", [[]])[0])
+                ids_goc = results.get("ids", [[]])[0]                # --- 🚀 SENTENCE WINDOW RETRIEVAL: Lấy parent khi tìm thấy chunk 🚀 ---
                 sentence_window_start = time.time()  # ← 🚀 BẮT ĐẦU ĐO LƯỜNG
                 final_docs = []
                 final_metas = []
@@ -7783,7 +7584,7 @@ Chỉ trả về các tag (1-3 tag), cách nhau bởi dấu phẩy:"""
                             if parent_result and parent_result.get("metadatas"):
                                 for p_meta in parent_result["metadatas"]:
                                     if p_meta.get("entry_type") == "parent_doc":
-                                        parent_content = p_meta.get("full_content", doc)
+                                        parent_content = decode_utf8_safe(p_meta.get("full_content", doc))
                                         final_docs.append(parent_content)
                                         final_metas.append(p_meta)
                                         seen_parents.add(parent_id)
@@ -8233,7 +8034,7 @@ TRẢ LỜI (CHỈ TÊN hoặc NONE):
                                     "saved_name": saved_name
                                 })
                         except Exception as e_parse:
-                            print(f"[hoi_thong_tin] Lỗi parse item: {e_parse}")
+                            print(f"[hoi_thong_tin] Lá»—i parse item: {e_parse}")
                             continue
                     
                     # V102: Hiển thị mỗi fact_key thành 1 album riêng
@@ -8423,10 +8224,10 @@ TRẢ LỜI (CHỈ TÊN hoặc NONE):
                     pass: P@ssw0rd!@#2504.
                     ```
                     
-                    Input: "user pass của 10.1.2.15"
+                    Input: "user pass cá»§a 10.1.2.15"
                     Câu trả lời ĐÚNG: user: root, pass: CaoHung@2019esx
                     
-                    Input: "user pass của 10.1.2.200"
+                    Input: "user pass cá»§a 10.1.2.200"
                     Câu trả lời ĐÚNG: user: administrator@caohung.local, pass: P@ssw0rd!@#2504.
 
                     Ví dụ Context (Đã sắp xếp):
@@ -8614,7 +8415,7 @@ BÂY GIỜ HÃY TRẢ LỜI (CHỈ TÊN FILE hoặc NONE):
                                 else:
                                     print("[FALLBACK GPT] Không có file nào trong DB")
                             except Exception as e_fallback:
-                                print(f"[FALLBACK GPT] Lỗi: {e_fallback}")
+                                print(f"[FALLBACK GPT] Lá»—i: {e_fallback}")
                                 import traceback
                                 traceback.print_exc()
                         
@@ -8648,13 +8449,13 @@ BÂY GIỜ HÃY TRẢ LỜI (CHỈ TÊN FILE hoặc NONE):
             print(f"\n{'='*60}")
             print(f"[PERFORMANCE V111] Query: '{cau_hoi[:50]}'")
             print(f"{'='*60}")
-            print(f"  GPT Classify:      {classify_time:.3f}s {'(SKIPPED ⚡)' if classify_time == 0 else parallel_note}")
-            print(f"  OpenAI Embeddings: {embed_time:.3f}s {'(Song song ⚡)' if embed_time == 0 and classify_time > 0 else ''}")
+            print(f"  GPT Classify:      {classify_time:.3f}s {'(SKIPPED âš¡)' if classify_time == 0 else parallel_note}")
+            print(f"  OpenAI Embeddings: {embed_time:.3f}s {'(Song song âš¡)' if embed_time == 0 and classify_time > 0 else ''}")
             print(f"  ChromaDB Search:   {chroma_time:.3f}s")
             print(f"  Sentence Window:   {sentence_window_time:.3f}s")
             print(f"  Sorting Results:   {sort_time:.3f}s")
             print(f"  GPT Filter:        {filter_time:.3f}s")
-            print(f"  LLM Answer:        {llm_answer_time:.3f}s {'(SKIPPED ⚡)' if llm_answer_time == 0 else ''}")
+            print(f"  LLM Answer:        {llm_answer_time:.3f}s {'(SKIPPED âš¡)' if llm_answer_time == 0 else ''}")
             print(f"  {'─'*58}")
             print(f"  TOTAL TIME:        {total_time:.3f}s")
             print(f"{'='*60}\n")
@@ -8756,7 +8557,7 @@ Chỉ trả về 1 số, không giải thích."""
                         print(f"[tim_kiem_file] V100: Đã copy file sang tên có extension: {saved_path_with_ext}")
                         saved_path = saved_path_with_ext
                     except Exception as e:
-                        print(f"[tim_kiem_file] V100: Lỗi khi copy file: {e}")
+                        print(f"[tim_kiem_file] V100: Lá»—i khi copy file: {e}")
                 elif os.path.exists(saved_path_with_ext):
                     # File có extension đã tồn tại
                     saved_path = saved_path_with_ext
@@ -8777,7 +8578,7 @@ Chỉ trả về 1 số, không giải thích."""
                     display="inline"     # Hiển thị inline
                 )
                 
-                # Gửi file element
+                # Gá»­i file element
                 await cl.Message(
                     content=f"Tìm thấy file: **{original_name}**",
                     elements=[file_element]
@@ -9259,7 +9060,7 @@ Chỉ trả về 1 số, không giải thích."""
         Examples:
             - "xem công việc giao cho duy"
             - "xem tất cả công việc giao duy"
-            - "xem task của khoa"
+            - "xem task cá»§a khoa"
         """
         import task_manager as tm
         import requests
@@ -9456,7 +9257,7 @@ Chỉ trả về 1 số, không giải thích."""
             "tool": xoa_nhac_nho
         },
         "luu_thong_tin": {
-            "rule": "(LƯU - ƯU TIÊN 1) CHỈ DÙNG nếu 'input' BẮT ĐẦU BẰNG 'lưu:', 'note:', 'save:', 'ghi chú:'."
+            "rule": "(LƯU - ƯU TIÊN 1) CHỈ DÙNG nếu 'input' BẮT ĐẦU BẰNG 'lưu:', 'note:', 'save:', 'ghi chú:'"
                     "(Ví dụ: 'lưu: pass server là 123')."
                     "NẾU KHỚP VỚI QUY TẮC NÀY, HÃY CHỌN NGAY LẬP TỨC.",
             "tool": luu_thong_tin
@@ -9480,7 +9281,7 @@ Chỉ trả về 1 số, không giải thích."""
             "rule": "(HOÀN THÀNH TASK) Nếu 'input' yêu cầu 'đánh dấu hoàn thành', 'hoàn thành công việc', 'xong task' -> Dùng `danh_dau_hoan_thanh`.",
             "tool": danh_dau_hoan_thanh
         },
-        # (Sửa lỗi V95)
+        # (Sá»­a lá»—i V95)
         "hoi_thong_tin": {
             "rule": "(HỎI/LỌC - ƯU TIÊN 1) Dùng cho TẤT CẢ các câu HỎI, TÌM KIẾM CÓ LỌC."
                     "(Ví dụ: 'xem ghi chú server', 'tìm file excel', 'cho tôi pass', 'tôi thích ăn gì?', 'ds file trong cong viec', 'xem ds hình', 'cho ảnh vũng tàu', 'xem danh muc','cho hình','lấy ...','gửi...')."
@@ -9660,11 +9461,11 @@ BƯỚC 2: Chọn Tool từ Nhóm tương ứng
 Sau khi đã xác định Ý định ở Bước 1, hãy chọn MỘT tool từ nhóm quy tắc tương ứng dưới đây.
 
 ⚠️ QUAN TRỌNG - KHI GỌI TOOL:
-- GIỮ NGUYÊN các từ khóa quan trọng từ input gốc của user
-- TUYỆT ĐỐI KHÔNG được bỏ các từ: "ảnh", "hình", "file", "word", "excel", "pdf"
-- VD: "cho anh du lich ha noi" → gọi hoi_thong_tin với "anh du lich ha noi" (GIỮ chữ "anh")
-- VD: "xem ds file word" → gọi hoi_thong_tin với "file word" (GIỮ cả "file" và "word")
-- Chỉ làm sạch ngữ pháp, KHÔNG bỏ từ khóa quan trọng!
+    - GIỮ NGUYÊN các từ khóa quan trọng từ input gốc của user
+    - TUYỆT ĐỐI KHÔNG được bỏ các từ: "ảnh", "hình", "file", "word", "excel", "pdf"
+    - VD: "cho anh du lich ha noi" → gọi hoi_thong_tin với "anh du lich ha noi" (GIỮ chữ "anh")
+    - VD: "xem ds file word" → gọi hoi_thong_tin với "file word" (GIỮ cả "file" và "word")
+    - Chỉ làm sạch ngữ pháp, KHÔNG bỏ từ khóa quan trọng!
 
 == NHÓM 'ASKING' ==
 (Nếu Ý định là 'ASKING', chỉ chọn 1 tool từ đây)
@@ -10201,10 +10002,10 @@ async def on_message(message: cl.Message):
                                 SCHEDULER.remove_job(job.id)
                                 print(f"[Task ACK] Đã hủy job nhắc lại: {job.id}")
                     except Exception as e_job:
-                        print(f"[Task ACK] Lỗi khi hủy jobs: {e_job}")
+                        print(f"[Task ACK] Lá»—i khi há»§y jobs: {e_job}")
                 
         except Exception as e:
-            print(f"[Escalation/Task ACK] Lỗi khi ack: {e}")
+            print(f"[Escalation/Task ACK] Lá»—i khi ack: {e}")
 
         # ----- 3) LOGIC XỬ LÝ (MỚI - V95) -----
         ai_output = None
@@ -10585,7 +10386,7 @@ async def on_chat_end():
             await asyncio.sleep(0.1) 
             print(f"[Session] Đã hủy task 'Thuê bao' cho {session_id}") 
     except Exception as e:
-        print(f"[Session] Lỗi khi on_chat_end: {e}")
+        print(f"[Session] Lá»—i khi on_chat_end: {e}")
 
 # =========================================================
 # 💬 Action Callbacks (UI)
@@ -10839,7 +10640,7 @@ async def on_select_user(action: cl.Action):
                             assigned_by_email=user_id_str
                         )
                     except Exception as e:
-                        print(f"[Task Create] Lỗi gửi notification: {e}")
+                        print(f"[Task Create] Lá»—i gá»­i notification: {e}")
                     
                     # Save FACT
                     try:
@@ -10942,7 +10743,7 @@ Chỉ trả về các tag (1-3 tag), cách nhau bởi dấu phẩy:"""
                                 assigned_by_email=user_email
                             )
                         except Exception as e:
-                            print(f"[Task Create] Lỗi gửi notification: {e}")
+                            print(f"[Task Create] Lá»—i gá»­i notification: {e}")
                         
                         # Display confirmation
                         await cl.Message(
@@ -11080,7 +10881,7 @@ async def on_view_tasks(action: cl.Action):
         grid_html = f"""
         <link rel="stylesheet" href="/public/elements/TaskGrid.css">
         <script src="/public/elements/TaskGrid.jsx" type="text/babel"></script>
-        <div id="task-grid-root" data-tasks='{json.dumps(tasks)}'></div>
+        <div id="task-grid-root" data-tasks='{json.dumps(tasks, ensure_ascii=False)}'></div>
         """
         
         element = CustomElement(
@@ -11129,7 +10930,7 @@ async def on_edit_single_task(action: cl.Action):
         grid_html = f"""
         <link rel="stylesheet" href="/public/elements/TaskGrid.css">
         <script src="/public/elements/TaskGrid.jsx" type="text/babel"></script>
-        <div id="task-grid-root" data-tasks='[{json.dumps(task)}]'></div>
+        <div id="task-grid-root" data-tasks='[{json.dumps(task, ensure_ascii=False)}]'></div>
         """
         
         element = CustomElement(
@@ -11251,4 +11052,5 @@ async def on_load_specific_session(action: cl.Action):
     
     new_elements_list = [loading_msg] + replayed_elements
     cl.user_session.set("elements", new_elements_list)
+
 
