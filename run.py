@@ -11,8 +11,8 @@ from dotenv import load_dotenv
 # Load environment variables
 load_dotenv()
 
-API_SERVER_PORT = os.getenv("API_SERVER_PORT", "8001")
-CHAINLIT_PORT = os.getenv("CHAINLIT_PORT", "8000")
+API_SERVER_PORT = os.getenv("API_SERVER_PORT", "8002")
+CHAINLIT_PORT = os.getenv("CHAINLIT_PORT", "8003")
 
 def start_api_server():
     """Khởi động API server trong subprocess"""
@@ -69,7 +69,7 @@ def main():
         
         # Chạy Chainlit với watch mode
         subprocess.run([
-            sys.executable, "-m", "chainlit", "run", str(app_path), "-w", "--port", CHAINLIT_PORT
+            sys.executable, "-m", "chainlit", "run", str(app_path), "-w", "--host", "0.0.0.0", "--port", CHAINLIT_PORT
         ])
         
     except KeyboardInterrupt:

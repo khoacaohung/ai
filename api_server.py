@@ -65,10 +65,16 @@ from langchain_core.messages import HumanMessage, AIMessage, SystemMessage
 from langchain_core.output_parsers import StrOutputParser
 from langchain_text_splitters import RecursiveCharacterTextSplitter
 from langchain_postgres.vectorstores import PGVector
-from langchain.agents import AgentExecutor, create_openai_tools_agent
+try:
+    from langgraph.prebuilt import create_react_agent
+    AGENT_EXECUTOR_AVAILABLE = True
+except ImportError:
+    AGENT_EXECUTOR_AVAILABLE = False
+    print("⚠️ langgraph not available, some features may be limited")
 from langchain.tools import tool
 from langchain.chains import create_retrieval_chain
 from langchain.chains.combine_documents import create_stuff_documents_chain
+from langchain.agents import AgentExecutor
 
 # Other imports
 import pandas as pd
@@ -787,30 +793,297 @@ async def get_user_sessions(user_email: str):
     
     return {"user_email": user_email, "sessions": sessions}
 
-class ConfirmUserSelectionRequest(BaseModel):
-    selected_emails: str
-    user_names: str
 
-@app.post("/api/confirm-user-selection")
-async def confirm_user_selection(request: ConfirmUserSelectionRequest):
-    """
-    Xử lý khi user xác nhận chọn người nhận task.
-    Lưu thông tin vào memory để tool tao_cong_viec sử dụng.
-    """
+# ==================== TASK MANAGEMENT ENDPOINTS ====================
+
+@app.post("/api/create-task-with-users")
+async def create_task_with_users(request: dict):
+    """Create task and assign to multiple users"""
     try:
-        logger.info(f"[API] User selection confirmed: {request.selected_emails}")
+        import task_manager as tm
         
-        # TODO: Store selected emails in session or trigger task creation
-        # For now, just return success
+        title = request.get("title", "")
+        due_date = request.get("due_date", "")
+        description = request.get("description", "")
+        priority = request.get("priority", "medium")
+        tags = request.get("tags", "")
+        assigned_emails = request.get("assigned_emails", "")  # comma-separated
+        created_by = request.get("created_by", "")
+        
+        if not title:
+            return {"success": False, "message": "Thiếu tiêu đề task"}
+        
+        if not created_by:
+            return {"success": False, "message": "Thiếu thông tin người tạo"}
+        
+        # Parse due_date if provided
+        due_date_obj = None
+        if due_date:
+            from datetime import datetime
+            try:
+                due_date_obj = datetime.strptime(due_date, '%d/%m/%Y %H:%M')
+            except:
+                try:
+                    due_date_obj = datetime.strptime(due_date, '%d/%m/%Y')
+                except:
+                    pass
+        
+        # Parse tags
+        tags_list = [t.strip() for t in tags.split(',')] if tags else []
+        
+        # Create task
+        task_id = tm.create_task(
+            user_email=created_by,  # user who creates the task
+            title=title,
+            due_date=due_date_obj,
+            description=description,
+            priority=priority,
+            tags=tags_list,
+            assigned_to=assigned_emails,
+            assigned_by=created_by
+        )
+        
+        if task_id:
+            assigned_list = assigned_emails.split(',') if assigned_emails else []
+            return {
+                "success": True,
+                "message": f"✅ Đã tạo task và giao cho {len(assigned_list)} người",
+                "task_id": task_id
+            }
+        else:
+            return {"success": False, "message": "Lỗi khi tạo task"}
+            
+    except Exception as e:
+        logger.error(f"Error creating task: {e}")
+        logger.error(traceback.format_exc())
+        return {"success": False, "message": f"Lỗi: {str(e)}"}
+
+
+@app.post("/api/filter-user-tasks")
+async def filter_user_tasks(request: dict):
+    """Filter tasks by selected users"""
+    try:
+        import task_manager as tm
+        
+        selected_emails = request.get("selected_emails", [])
+        current_user_email = request.get("current_user_email", "")
+        
+        if not selected_emails:
+            return {"success": False, "message": "Chưa chọn user nào", "tasks": []}
+        
+        # Get tasks assigned to selected users and created by current user
+        all_tasks = []
+        for email in selected_emails:
+            tasks = tm.get_tasks(
+                user_email=None,
+                assigned_to=email,
+                status=None
+            )
+            # Filter by creator
+            filtered = [t for t in tasks if t.get('assigned_by') == current_user_email]
+            all_tasks.extend(filtered)
+        
+        # Convert datetime to string for JSON
+        def convert_datetime(obj):
+            from datetime import datetime
+            if isinstance(obj, dict):
+                return {k: convert_datetime(v) for k, v in obj.items()}
+            elif isinstance(obj, list):
+                return [convert_datetime(item) for item in obj]
+            elif isinstance(obj, datetime):
+                return obj.strftime('%d/%m/%Y %H:%M')
+            else:
+                return obj
+        
+        tasks_clean = convert_datetime(all_tasks)
         
         return {
             "success": True,
-            "message": f"✅ Đã chọn: {request.user_names}",
-            "selected_emails": request.selected_emails
+            "tasks": tasks_clean,
+            "count": len(tasks_clean)
         }
+        
     except Exception as e:
-        logger.error(f"❌ Error confirming user selection: {e}")
-        raise HTTPException(status_code=500, detail=str(e))
+        logger.error(f"Error filtering tasks: {e}")
+        return {"success": False, "message": f"Lỗi: {str(e)}", "tasks": []}
+
+
+@app.post("/api/complete-task")
+async def complete_task_api(request: dict):
+    """Mark task as completed"""
+    try:
+        import task_manager as tm
+        task_id = request.get("task_id")
+        user_email = request.get("user_email", "")
+        
+        if not task_id:
+            return {"success": False, "message": "Thiếu task_id"}
+        
+        result = tm.complete_task(task_id, user_email)
+        if result:
+            return {"success": True, "message": "Đã hoàn thành task"}
+        else:
+            return {"success": False, "message": "Không thể hoàn thành task"}
+    except Exception as e:
+        logger.error(f"Error completing task: {e}")
+        return {"success": False, "message": str(e)}
+
+
+@app.post("/api/delete-task")
+async def delete_task_api(request: dict):
+    """Delete a task"""
+    try:
+        import task_manager as tm
+        task_id = request.get("task_id")
+        user_email = request.get("user_email", "")
+        
+        if not task_id:
+            return {"success": False, "message": "Thiếu task_id"}
+        
+        result = tm.delete_task(task_id, user_email)
+        if result:
+            return {"success": True, "message": "Đã xóa task"}
+        else:
+            return {"success": False, "message": "Không thể xóa task"}
+    except Exception as e:
+        logger.error(f"Error deleting task: {e}")
+        return {"success": False, "message": str(e)}
+
+
+@app.post("/api/edit-task")
+async def edit_task_api(request: dict):
+    """Edit/update a task"""
+    try:
+        import task_manager as tm
+        from datetime import datetime
+        
+        task_id = request.get("task_id")
+        user_email = request.get("user_email", "")
+        
+        if not task_id:
+            return {"success": False, "message": "Thiếu task_id"}
+        
+        # Parse due_date if provided
+        due_date_str = request.get("due_date")
+        due_date_obj = None
+        if due_date_str:
+            try:
+                due_date_obj = datetime.strptime(due_date_str, '%d/%m/%Y %H:%M')
+            except:
+                try:
+                    due_date_obj = datetime.strptime(due_date_str, '%d/%m/%Y')
+                except:
+                    pass
+        
+        # Parse tags
+        tags = request.get("tags", "")
+        tags_list = [t.strip() for t in tags.split(',')] if tags else []
+        
+        result = tm.update_task(
+            task_id=task_id,
+            user_email=user_email,
+            title=request.get("title"),
+            description=request.get("description"),
+            due_date=due_date_obj,
+            priority=request.get("priority"),
+            tags=tags_list,
+            status=request.get("status")
+        )
+        
+        if result:
+            return {"success": True, "message": "Đã cập nhật task"}
+        else:
+            return {"success": False, "message": "Không thể cập nhật task"}
+    except Exception as e:
+        logger.error(f"Error editing task: {e}")
+        logger.error(traceback.format_exc())
+        return {"success": False, "message": str(e)}
+
+
+@app.post("/api/acknowledge-task")
+async def acknowledge_task_api(request: dict):
+    """Acknowledge/accept a task assignment"""
+    try:
+        import task_manager as tm
+        
+        task_id = request.get("task_id")
+        user_email = request.get("user_email", "")
+        
+        if not task_id:
+            return {"success": False, "message": "Thiếu task_id"}
+        
+        # Update task status to 'pending' (accepted)
+        result = tm.update_task(
+            task_id=task_id,
+            user_email=user_email,
+            status="pending"
+        )
+        
+        if result:
+            return {"success": True, "message": "Đã chấp nhận task"}
+        else:
+            return {"success": False, "message": "Không thể chấp nhận task"}
+    except Exception as e:
+        logger.error(f"Error acknowledging task: {e}")
+        return {"success": False, "message": str(e)}
+
+
+@app.get("/api/get-users")
+async def get_users_api():
+    """Get all users for selection"""
+    try:
+        import task_manager as tm
+        users = tm.get_all_users()
+        
+        # Convert to simple format
+        users_clean = [
+            {
+                "email": u.get("email", ""),
+                "name": u.get("name", u.get("email", "").split("@")[0])
+            }
+            for u in users
+        ]
+        
+        return {"success": True, "users": users_clean}
+    except Exception as e:
+        logger.error(f"Error getting users: {e}")
+        return {"success": False, "users": [], "message": str(e)}
+
+
+@app.get("/api/task-acknowledgments/{task_id}")
+async def get_task_acknowledgments(task_id: int):
+    """Get acknowledgment status for a task"""
+    try:
+        from postgres_utils import get_connection, release_connection
+        
+        # Get task details
+        conn = get_connection()
+        cursor = conn.cursor()
+        
+        cursor.execute("""
+            SELECT status, assigned_to, assigned_by 
+            FROM tasks 
+            WHERE id = %s
+        """, (task_id,))
+        
+        result = cursor.fetchone()
+        cursor.close()
+        release_connection(conn)
+        
+        if result:
+            status, assigned_to, assigned_by = result
+            return {
+                "success": True,
+                "acknowledged": status != "pending_acceptance",
+                "status": status
+            }
+        else:
+            return {"success": False, "message": "Task không tồn tại"}
+            
+    except Exception as e:
+        logger.error(f"Error getting acknowledgments: {e}")
+        return {"success": False, "message": str(e)}
+
 
 # =========================================================
 # MAIN ENTRY POINT
@@ -826,10 +1099,13 @@ if __name__ == "__main__":
     print("📚 Docs: http://localhost:8000/docs")
     print("=" * 60)
     
+    # Đọc port từ environment variable, mặc định 8001
+    api_port = int(os.getenv("API_SERVER_PORT", "8001"))
+    
     uvicorn.run(
         "api_server:app",
         host="0.0.0.0",
-        port=8000,
+        port=api_port,
         reload=True,
         log_level="info"
     )

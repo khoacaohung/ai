@@ -476,3 +476,8 @@ class PostgreSQLDataLayer(BaseDataLayer):
         Returns empty string as PostgreSQL doesn't have a web UI.
         """
         return ""
+    
+    def close(self):
+        """Close database connections (required abstract method)."""
+        # PostgreSQL connections are managed by connection pool, so nothing to do here
+        pass

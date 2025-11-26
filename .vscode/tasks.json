@@ -1,0 +1,10 @@
+{
+	"version": "2.0.0",
+	"tasks": [
+		{
+			"label": "read_docs",
+			"type": "shell",
+			"command": "type ARCHITECTURE.md README_API_CHAT.md"
+		}
+	]
+}

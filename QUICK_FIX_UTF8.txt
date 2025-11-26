@@ -1,0 +1,38 @@
+# ⚡ QUICK FIX - Lỗi Hiển Thị Tiếng Việt
+
+## Vấn đề
+Console hiển thị ký tự lỗi: `âœ… Sá»­ dá»¥ng` thay vì `✅ Sử dụng`
+
+## Giải pháp nhanh
+
+### Option 1: Dùng script có sẵn (KHUYẾN NGHỊ)
+```powershell
+.\start_utf8.ps1
+```
+
+### Option 2: Setup thủ công (Copy-paste vào terminal)
+```powershell
+chcp 65001
+[Console]::OutputEncoding = [System.Text.Encoding]::UTF8
+$env:PYTHONIOENCODING = "utf-8"
+.\venv311\Scripts\Activate.ps1
+chainlit run app_notes.py --port 8000
+```
+
+### Option 3: Chạy setup script trước
+```powershell
+.\setup_utf8.ps1
+# Sau đó chạy app như bình thường
+.\venv311\Scripts\Activate.ps1
+chainlit run app_notes.py --port 8000
+```
+
+## Scripts có sẵn
+
+- `start_utf8.ps1` - Chạy Chainlit (port 8000)
+- `start_api_utf8.ps1` - Chạy API Server (port 8001)  
+- `start_both_utf8.ps1` - Chạy cả hai
+- `setup_utf8.ps1` - Chỉ setup UTF-8 (không chạy app)
+
+## Xem chi tiết
+`FIX_CONSOLE_UTF8.md`

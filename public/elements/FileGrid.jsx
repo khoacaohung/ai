@@ -25,7 +25,7 @@
       downloadName = downloadName + '.' + ext;
     }
     
-    const url = `http://localhost:8001/api/download-file?file_path=${encodeURIComponent(file.file_path)}&filename=${encodeURIComponent(downloadName)}`;
+    const url = `/api/download-file?file_path=${encodeURIComponent(file.file_path)}&filename=${encodeURIComponent(downloadName)}`;
     console.log('Download:', downloadName, 'from', file.file_path);
     
     const link = document.createElement('a');
@@ -42,7 +42,7 @@
     e.stopPropagation();
     if (!confirm('Xoa file "' + file.name + '"?')) return;
     try {
-      const res = await fetch('http://localhost:8001/api/delete-file', {
+      const res = await fetch('/api/delete-file', {
         method: 'POST',
         headers: {'Content-Type': 'application/json'},
         body: JSON.stringify({ doc_id: file.doc_id, file_path: file.file_path })

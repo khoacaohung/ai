@@ -54,7 +54,7 @@
         
         // Send token to backend (API server on port 8001)
         try {
-          const response = await fetch('http://localhost:8001/api/register-fcm-token', {
+          const response = await fetch('/api/register-fcm-token', {
             method: 'POST',
             headers: { 'Content-Type': 'application/json' },
             body: JSON.stringify({ 

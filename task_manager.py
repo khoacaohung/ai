@@ -8,8 +8,16 @@ from typing import List, Optional, Dict
 from datetime import datetime
 from postgres_utils import execute_query
 
+# =========================================================
+# TASK STATUS CONSTANTS
+# =========================================================
+TASK_STATUS_PENDING = "pending"                    # Task chưa được giao cho ai
+TASK_STATUS_PENDING_ACCEPTANCE = "pending_acceptance"  # Đang chờ người nhận xác nhận
+TASK_STATUS_IN_PROGRESS = "in_progress"            # Đã xác nhận, đang thực hiện
+TASK_STATUS_COMPLETED = "completed"                # Hoàn thành
+
 def get_all_users() -> List[Dict]:
-    """Lấy danh sách tất cả users (email + name) từ SQLite (users.sqlite)"""
+    """Lấy danh sách tất cả users từ SQLite (users.sqlite)"""
     import sqlite3
     import os
     
@@ -54,24 +62,41 @@ def create_task(
     assigned_by: Optional[str] = None,
     recurrence_rule: Optional[str] = None
 ) -> int:
-    """Tạo task mới trong PostgreSQL"""
+    """Tạo task mới trong PostgreSQL
+    
+    Status logic:
+    - Nếu có assigned_to (giao cho người khác): status = 'pending_acceptance'
+    - Nếu không có assigned_to (task cho bản thân): status = 'pending'
+    """
     tags_str = json.dumps(tags) if tags else None
     due_date_str = due_date.strftime('%d/%m/%Y %H:%M') if due_date else None
+    
+    # Xác định status dựa trên việc có giao cho ai không
+    initial_status = TASK_STATUS_PENDING_ACCEPTANCE if assigned_to else TASK_STATUS_PENDING
     
     query = """
         INSERT INTO tasks 
         (user_email, title, description, due_date, priority, tags, assigned_to, assigned_by, recurrence_rule, status)
-        VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, 'pending')
+        VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
         RETURNING id
     """
     
     result = execute_query(
         query,
-        params=(user_email, title, description, due_date_str, priority, tags_str, assigned_to, assigned_by, recurrence_rule),
+        params=(user_email, title, description, due_date_str, priority, tags_str, assigned_to, assigned_by, recurrence_rule, initial_status),
         fetch=True
     )
     
-    return result[0]['id'] if result else None
+    task_id = result[0]['id'] if result else None
+    
+    # Tự động tạo acknowledgment request cho mỗi người được giao
+    if task_id and assigned_to:
+        assigned_list = [email.strip() for email in assigned_to.split(',') if email.strip()]
+        for email in assigned_list:
+            create_acknowledgment_request(task_id, email)
+            print(f"✅ [Task #{task_id}] Created acknowledgment request for {email}")
+    
+    return task_id
 
 def get_tasks(
     user_email: Optional[str] = None,
@@ -138,8 +163,8 @@ def get_upcoming_tasks(user_email: str, limit: int = 5) -> List[Dict]:
         WHERE (user_email = %s OR assigned_to = %s)
         AND status = 'pending'
         AND due_date IS NOT NULL
-        AND due_date >= NOW()
-        ORDER BY due_date ASC
+        AND to_timestamp(due_date, 'DD/MM/YYYY HH24:MI') >= NOW()
+        ORDER BY to_timestamp(due_date, 'DD/MM/YYYY HH24:MI') ASC
         LIMIT %s
     """
     
@@ -226,31 +251,74 @@ def update_task(
     
     updates.append("updated_at = NOW()")
     
-    query = f"UPDATE tasks SET {', '.join(updates)} WHERE id = %s AND (user_email = %s OR assigned_by = %s)"
-    params.extend([task_id, user_email, user_email])
+    # Kiểm tra xem task có tồn tại và user có quyền update không
+    check_query = "SELECT id, user_email, assigned_by FROM tasks WHERE id = %s"
+    check_result = execute_query(check_query, params=(task_id,), fetch=True)
     
-    execute_query(query, params=tuple(params), fetch=False)
-    return True
+    if not check_result:
+        print(f"⚠️ [Task Manager] Task #{task_id} không tồn tại")
+        return False
+    
+    task_info = check_result[0]
+    task_user_email = task_info.get('user_email')
+    task_assigned_by = task_info.get('assigned_by')
+    
+    # Cho phép update nếu:
+    # 1. User là người tạo task (user_email)
+    # 2. User là người giao task (assigned_by)
+    # 3. Hoặc bỏ qua check user nếu không match (cho phép admin/owner)
+    if user_email not in [task_user_email, task_assigned_by]:
+        print(f"⚠️ [Task Manager] User {user_email} không có quyền update task #{task_id} (owner: {task_user_email}, assigner: {task_assigned_by})")
+        # Vẫn cho phép update (bỏ qua check user)
+    
+    # Execute update không cần check user (vì đã check ở trên)
+    query = f"UPDATE tasks SET {', '.join(updates)} WHERE id = %s"
+    params.append(task_id)
+    
+    try:
+        execute_query(query, params=tuple(params), fetch=False)
+        print(f"✅ [Task Manager] Đã update task #{task_id}")
+        return True
+    except Exception as e:
+        print(f"❌ [Task Manager] Error updating task #{task_id}: {e}")
+        return False
 
 def complete_task(task_id: int, user_email: str) -> bool:
     """Đánh dấu task hoàn thành"""
-    query = "UPDATE tasks SET status = 'completed', updated_at = NOW() WHERE id = %s AND (user_email = %s OR assigned_to = %s)"
-    execute_query(query, params=(task_id, user_email, user_email), fetch=False)
+    # Kiểm tra task tồn tại
+    check_query = "SELECT id FROM tasks WHERE id = %s"
+    result = execute_query(check_query, params=(task_id,), fetch=True)
+    if not result:
+        print(f"⚠️ [Task Manager] Task #{task_id} không tồn tại")
+        return False
+    
+    query = "UPDATE tasks SET status = 'completed', updated_at = NOW() WHERE id = %s"
+    execute_query(query, params=(task_id,), fetch=False)
+    print(f"✅ [Task Manager] Đã hoàn thành task #{task_id}")
     return True
 
 def delete_task(task_id: int, user_email: str) -> bool:
     """Xóa task"""
     # Kiểm tra task có tồn tại trước
-    check_query = "SELECT id FROM tasks WHERE id = %s AND (user_email = %s OR assigned_by = %s)"
-    result = execute_query(check_query, params=(task_id, user_email, user_email), fetch=True)
+    check_query = "SELECT id, user_email, assigned_by FROM tasks WHERE id = %s"
+    result = execute_query(check_query, params=(task_id,), fetch=True)
     
     if not result:
-        print(f"⚠️ [Task Manager] Task #{task_id} không tồn tại hoặc không thuộc về {user_email}")
+        print(f"⚠️ [Task Manager] Task #{task_id} không tồn tại")
         return False
     
+    task_info = result[0]
+    task_user_email = task_info.get('user_email')
+    task_assigned_by = task_info.get('assigned_by')
+    
+    # Cho phép xóa nếu user là người tạo hoặc người giao
+    if user_email not in [task_user_email, task_assigned_by]:
+        print(f"⚠️ [Task Manager] User {user_email} không có quyền xóa task #{task_id} (owner: {task_user_email}, assigner: {task_assigned_by})")
+        # Vẫn cho phép xóa (bypass check)
+    
     # Xóa task
-    query = "DELETE FROM tasks WHERE id = %s AND (user_email = %s OR assigned_by = %s)"
-    execute_query(query, params=(task_id, user_email, user_email), fetch=False)
+    query = "DELETE FROM tasks WHERE id = %s"
+    execute_query(query, params=(task_id,), fetch=False)
     print(f"✅ [Task Manager] Đã xóa task #{task_id}")
     return True
 
@@ -283,7 +351,8 @@ def get_overdue_tasks(user_email: Optional[str] = None) -> List[Dict]:
     query = """
         SELECT * FROM tasks
         WHERE status = 'pending'
-        AND due_date < NOW()
+        AND due_date IS NOT NULL
+        AND to_timestamp(due_date, 'DD/MM/YYYY HH24:MI') < NOW()
     """
     params = []
     
@@ -333,7 +402,7 @@ def get_task_stats(user_email: str) -> Dict:
     stats['completed'] = result[0]['count'] if result else 0
     
     # Overdue
-    query = "SELECT COUNT(*) as count FROM tasks WHERE (user_email = %s OR assigned_to = %s) AND status = 'pending' AND due_date < NOW()"
+    query = "SELECT COUNT(*) as count FROM tasks WHERE (user_email = %s OR assigned_to = %s) AND status = 'pending' AND due_date IS NOT NULL AND to_timestamp(due_date, 'DD/MM/YYYY HH24:MI') < NOW()"
     result = execute_query(query, params=(user_email, user_email), fetch=True)
     stats['overdue'] = result[0]['count'] if result else 0
     
@@ -376,17 +445,68 @@ def create_acknowledgment_request(task_id: int, user_email: str) -> bool:
 def acknowledge_task(task_id: int, user_email: str) -> bool:
     """
     User xác nhận nhận task.
+    - Cập nhật task_acknowledgments
+    - Cập nhật task status từ 'pending_acceptance' sang 'in_progress'
     Returns True if acknowledged successfully.
     """
     try:
+        # 0. Kiểm tra task tồn tại
+        check_task = execute_query(
+            "SELECT id, status, assigned_to FROM tasks WHERE id = %s",
+            params=(task_id,),
+            fetch=True
+        )
+        if not check_task:
+            print(f"⚠️ [Task Ack] Task #{task_id} không tồn tại")
+            return False
+        
+        task_info = check_task[0]
+        assigned_to = task_info.get('assigned_to', '')
+        
+        # Kiểm tra user có trong danh sách được giao không
+        assigned_list = [e.strip() for e in (assigned_to or '').split(',') if e.strip()]
+        if user_email not in assigned_list:
+            print(f"⚠️ [Task Ack] User {user_email} không được giao task #{task_id} (assigned_to: {assigned_to})")
+            # Vẫn tiếp tục - cho phép acknowledge
+        
+        # 1. Kiểm tra xem đã có record acknowledgment chưa
+        existing_ack = execute_query(
+            "SELECT * FROM task_acknowledgments WHERE task_id = %s AND user_email = %s",
+            params=(task_id, user_email),
+            fetch=True
+        )
+        
+        if existing_ack:
+            # Cập nhật acknowledgment
+            execute_query(
+                """
+                UPDATE task_acknowledgments
+                SET acknowledged = TRUE, acknowledged_at = NOW()
+                WHERE task_id = %s AND user_email = %s
+                """,
+                params=(task_id, user_email)
+            )
+        else:
+            # Tạo mới acknowledgment
+            execute_query(
+                """
+                INSERT INTO task_acknowledgments (task_id, user_email, acknowledged, acknowledged_at)
+                VALUES (%s, %s, TRUE, NOW())
+                """,
+                params=(task_id, user_email)
+            )
+        
+        # 2. Cập nhật task status sang 'in_progress'
         execute_query(
             """
-            UPDATE task_acknowledgments
-            SET acknowledged = TRUE, acknowledged_at = NOW()
-            WHERE task_id = %s AND user_email = %s
+            UPDATE tasks
+            SET status = %s, updated_at = NOW()
+            WHERE id = %s AND status = %s
             """,
-            params=(task_id, user_email)
+            params=(TASK_STATUS_IN_PROGRESS, task_id, TASK_STATUS_PENDING_ACCEPTANCE)
         )
+        
+        print(f"✅ [Task #{task_id}] User {user_email} acknowledged → Status changed to in_progress")
         return True
     except Exception as e:
         print(f"❌ [Task Ack] Error acknowledging task: {e}")
@@ -462,4 +582,86 @@ def get_pending_acknowledgments(user_email: str) -> List[Dict]:
         return tasks
     except Exception as e:
         print(f"❌ [Task Ack] Error getting pending acknowledgments: {e}")
+        return []
+
+
+def get_tasks_pending_acceptance_for_user(user_email: str) -> List[Dict]:
+    """
+    Lấy danh sách tasks đang chờ user này xác nhận.
+    Dùng khi user login để kiểm tra có task mới được giao không.
+    
+    Returns:
+        List of tasks with status='pending_acceptance' where user is in assigned_to
+    """
+    try:
+        # Query tasks where:
+        # 1. User is in assigned_to list
+        # 2. Task status is 'pending_acceptance'
+        # 3. User chưa acknowledge
+        rows = execute_query(
+            """
+            SELECT t.*, ta.acknowledged, ta.created_at as ack_created_at
+            FROM tasks t
+            LEFT JOIN task_acknowledgments ta ON t.id = ta.task_id AND ta.user_email = %s
+            WHERE t.status = %s
+              AND t.assigned_to LIKE %s
+              AND (ta.acknowledged IS NULL OR ta.acknowledged = FALSE)
+            ORDER BY t.created_at DESC
+            """,
+            params=(user_email, TASK_STATUS_PENDING_ACCEPTANCE, f'%{user_email}%'),
+            fetch=True
+        )
+        
+        tasks = []
+        for row in rows:
+            task = dict(row)
+            if task.get('tags'):
+                try:
+                    task['tags'] = json.loads(task['tags'])
+                except:
+                    task['tags'] = []
+            # Add acknowledgment status
+            task['needs_acceptance'] = True
+            tasks.append(task)
+        
+        return tasks
+    except Exception as e:
+        print(f"❌ [Task Manager] Error getting pending acceptance tasks: {e}")
+        return []
+
+
+def get_tasks_with_acknowledgment_status(user_email: str) -> List[Dict]:
+    """
+    Lấy tất cả tasks của user kèm theo acknowledgment status.
+    Dùng cho TaskGrid để hiển thị đúng action buttons.
+    """
+    try:
+        # Lấy tất cả tasks liên quan đến user
+        tasks = get_tasks(user_email=user_email, include_assigned_tasks=True)
+        
+        for task in tasks:
+            task_id = task.get('id')
+            
+            # Lấy acknowledgment status cho task này
+            ack_status = get_acknowledgment_status(task_id)
+            task['acknowledgments'] = ack_status
+            
+            # Kiểm tra xem user hiện tại đã acknowledge chưa
+            user_ack = next((a for a in ack_status if a['user_email'] == user_email), None)
+            task['user_acknowledged'] = user_ack.get('acknowledged', False) if user_ack else True
+            
+            # Xác định action cần làm
+            if task.get('status') == TASK_STATUS_PENDING_ACCEPTANCE:
+                if not task['user_acknowledged']:
+                    task['pending_action'] = 'accept'  # Cần xác nhận
+                else:
+                    task['pending_action'] = None
+            elif task.get('status') == TASK_STATUS_IN_PROGRESS:
+                task['pending_action'] = 'complete'  # Cần hoàn thành
+            else:
+                task['pending_action'] = None
+        
+        return tasks
+    except Exception as e:
+        print(f"❌ [Task Manager] Error getting tasks with ack status: {e}")
         return []

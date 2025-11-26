@@ -1,0 +1,16 @@
+# requirements_ui.txt
+# Dependencies cho UI Chainlit (Frontend)
+
+# Chainlit Framework
+chainlit>=1.0.0
+
+# Authentication
+werkzeug>=3.0.0
+
+# Database (SQLite for user auth)
+# (Built-in with Python, no external package needed)
+
+# Utils
+python-dotenv>=1.0.0
+requests>=2.31.0
+

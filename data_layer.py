@@ -332,3 +332,8 @@ class SQLiteDataLayer(BaseDataLayer):
     def build_debug_url(self) -> str:
         """Build debug URL (trả về empty)"""
         return ""
+    
+    def close(self):
+        """Close database connections (required abstract method)."""
+        # SQLite connections are closed after each operation, so nothing to do here
+        pass

@@ -1,0 +1,26 @@
+{
+  "user pass server 10.1.2.200": {
+    "key": "server_thong_tin",
+    "label": "Server Thông Tin"
+  },
+  "user pass server 10.1.2.200 admin p@ssw0rd": {
+    "key": "server_thong_tin",
+    "label": "Server Thông Tin"
+  },
+  "ăn cơm": {
+    "key": "server_thong_tin",
+    "label": "Server Thông Tin"
+  },
+  "an ca": {
+    "key": "server_thong_tin",
+    "label": "Server Thông Tin"
+  },
+  "ăn bánh": {
+    "key": "server_thong_tin",
+    "label": "Server Thông Tin"
+  },
+  "ăn cá": {
+    "key": "server_thong_tin",
+    "label": "Server Thông Tin"
+  }
+}

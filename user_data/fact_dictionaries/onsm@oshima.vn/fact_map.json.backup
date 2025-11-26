@@ -1,0 +1,18 @@
+{
+  "ăn cá": {
+    "key": "so_thich_an_uong",
+    "label": "Sở Thích Ăn Uống"
+  },
+  "pass server": {
+    "key": "server_thong_tin",
+    "label": "Server Thông Tin"
+  },
+  "ăn cá hồi": {
+    "key": "so_thich_an_uong",
+    "label": "Sở Thích Ăn Uống"
+  },
+  "thông tin địa chỉ nhà hà nội": {
+    "key": "server_thong_tin",
+    "label": "Server Thông Tin"
+  }
+}

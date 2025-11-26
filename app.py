@@ -22,6 +22,7 @@ from langchain_text_splitters import RecursiveCharacterTextSplitter
 from langchain_postgres.vectorstores import PGVector
 # from langchain_huggingface import HuggingFaceEmbeddings  # ⚠️ DISABLED: PyTorch conflict
 from langchain_core.prompts import PromptTemplate
+from langchain.agents import AgentExecutor
 from postgres_utils import get_postgres_connection_string, init_connection_pool, test_connection
 from langchain_core.output_parsers import StrOutputParser
 from langchain_openai import ChatOpenAI
@@ -41,7 +42,6 @@ from dotenv import load_dotenv
 from apscheduler.triggers.interval import IntervalTrigger
 from langchain.tools import tool
 import requests
-from langchain.agents import AgentExecutor
 from langchain.agents import create_openai_tools_agent
 from dateutil import parser as dtparser  # pip install python-dateutil
 from apscheduler.schedulers.asyncio import AsyncIOScheduler  # pip install apscheduler
@@ -771,10 +771,9 @@ async def search_users_by_name(name_query: str) -> List[Dict]:
 
 async def ask_user_selection(users: List[Dict], context: str = "task") -> Optional[str]:
     """
-    Hiển thị UI chọn người dùng.
-    - context="task": Chọn người để TẠO task mới (chỉ hiển thị danh sách người)
-    - context="filter": Chọn người để XEM tasks của họ (hiển thị cả TaskGrid)
-    Returns: comma-separated emails or None if cancelled
+    Hiển thị TaskManagerGrid - unified component với user selection + task grid + filters.
+    Returns: comma-separated emails (e.g., "user1@domain.com,user2@domain.com")
+             or None if cancelled
     """
     if not users:
         return None
@@ -782,7 +781,11 @@ async def ask_user_selection(users: List[Dict], context: str = "task") -> Option
     # Get current user email
     user_email = cl.user_session.get("user_email", "")
     
-    # Convert datetime objects to strings for JSON serialization
+    # Fetch all tasks created by current user
+    import task_manager as tm
+    all_tasks = tm.get_tasks(user_email)
+    
+    # Convert datetime objects to strings for JSON serialization (both users and tasks)
     def convert_datetime_to_str(obj):
         """Recursively convert datetime objects to strings in dict"""
         if isinstance(obj, dict):
@@ -795,74 +798,65 @@ async def ask_user_selection(users: List[Dict], context: str = "task") -> Option
             return obj
     
     users_clean = convert_datetime_to_str(users)
+    tasks_clean = convert_datetime_to_str(all_tasks)
     
-    # CASE 1: Chọn người để TẠO task mới (context="task")
+    # Get pending task info if context is "task" (for task creation flow)
+    pending_task = None
     if context == "task":
-        # Tạo Actions cho từng user
-        actions = []
-        for user in users_clean:
-            user_name = user.get('name') or user.get('email', '').split('@')[0]
-            actions.append(
-                cl.Action(
-                    name="select_user",
-                    value=user.get('email'),
-                    payload={"email": user.get('email'), "context": "task"},
-                    label=f"✓ {user_name}"
-                )
-            )
-        
-        # Chỉ hiển thị danh sách người, KHÔNG hiển thị tasks hiện có
-        await cl.Message(
-            content=f"👥 **Chọn người nhận công việc** - Tìm thấy {len(users)} người",
-            actions=actions,
-            elements=[
-                cl.CustomElement(
-                    name="TaskFilterPanel",
-                    props={
-                        "users": users_clean,
-                        "userEmail": user_email,
-                        "targetId": "taskgrid-main",
-                        "preselectedUsers": users_clean if len(users_clean) == 1 else [],
-                        "context": "task"  # Thêm context để hiển thị nút xác nhận
-                    }
-                )
-            ]
-        ).send()
-        return None
+        pending_task_data = cl.user_session.get("pending_task_creation")
+        if pending_task_data:
+            pending_task = convert_datetime_to_str(pending_task_data)
     
-    # CASE 2: Chọn người để XEM tasks (context="filter")
+    # Build TaskFilterPanel props
+    filter_panel_props = {
+        "users": users_clean,
+        "userEmail": user_email,
+        "targetId": "taskgrid-main",  # ID to communicate with TaskGrid
+        "preselectedUsers": [] if context == "task" else users_clean,  # Don't preselect when creating task
+        "context": context  # "task" for creating task, "filter" for viewing tasks
+    }
+    
+    # Add pendingTask if available (for direct API task creation)
+    if pending_task:
+        filter_panel_props["pendingTask"] = pending_task
+    
+    # Build elements based on context
+    elements = [
+        cl.CustomElement(
+            name="TaskFilterPanel",
+            props=filter_panel_props
+        )
+    ]
+    
+    # Only show TaskGrid when context is "filter" (viewing tasks)
+    # When creating task (context="task"), don't show grid to avoid confusion
+    if context == "filter":
+        elements.append(
+            cl.CustomElement(
+                name="TaskGrid",
+                props={
+                    "id": "taskgrid-main",
+                    "title": f"📋 Danh sách công việc ({len(all_tasks)})",
+                    "tasks": tasks_clean,
+                    "stats": {},
+                    "showFilters": True
+                }
+            )
+        )
+    
+    # Different message based on context
+    if context == "task":
+        content_msg = f"👥 **Chọn người nhận công việc** - Tìm thấy {len(users)} người"
     else:
-        # Hiển thị cả TaskGrid với tasks hiện có
-        import task_manager as tm
-        all_tasks = tm.get_tasks(user_email)
-        tasks_clean = convert_datetime_to_str(all_tasks)
-        
-        await cl.Message(
-            content=f"📊 **Quản lý công việc** - Tìm thấy {len(users)} người dùng và {len(all_tasks)} công việc",
-            elements=[
-                cl.CustomElement(
-                    name="TaskFilterPanel",
-                    props={
-                        "users": users_clean,
-                        "userEmail": user_email,
-                        "targetId": "taskgrid-main",
-                        "preselectedUsers": users_clean if len(users_clean) == 1 else [],
-                        "context": "filter"  # Context xem tasks
-                    }
-                ),
-                cl.CustomElement(
-                    name="TaskGrid",
-                    props={
-                        "id": "taskgrid-main",
-                        "title": f"📋 Danh sách công việc ({len(all_tasks)})",
-                        "tasks": tasks_clean,
-                        "stats": {},
-                        "showFilters": True
-                    }
-                )
-            ]
-        ).send()
-        return None
+        content_msg = f"📊 **Quản lý công việc** - Tìm thấy {len(users)} người dùng và {len(all_tasks)} công việc"
+    
+    await cl.Message(
+        content=content_msg,
+        elements=elements
+    ).send()
+    
+    return None
+
 
 def _vectorstore_query(vectorstore: Any, query_embeddings: list, n_results: int, where: dict = None, where_document: dict = None, include: list = None):
     """
@@ -1176,6 +1170,14 @@ async def on_start_after_login():
     internal_session_id = str(uuid.uuid4())
     cl.user_session.set("chainlit_internal_id", internal_session_id)
     print(f"✅ [Session] Đã tạo Internal ID (Tab ID): {internal_session_id}")
+    
+    # 🔧 FIX: Ensure .files session directory exists
+    try:
+        session_files_dir = os.path.join(".files", internal_session_id)
+        os.makedirs(session_files_dir, exist_ok=True)
+        print(f"✅ [Session] Created files directory: {session_files_dir}")
+    except Exception as e:
+        print(f"⚠️ [Session] Warning: Could not create files directory: {e}")
     # --- 🚀 KẾT THÚC SỬA LỖI 🚀 ---
     # --- 🚀 BẮT ĐẦU CẬP NHẬT 🚀 ---
     # 1b. Lấy quyền Admin VÀ TÊN từ CSDL
@@ -5660,6 +5662,18 @@ class DatLichSchema(BaseModel):
 
 class LuuThongTinSchema(BaseModel):
     noi_dung: str = Field(..., description="Nội dung thông tin (văn bản) cần lưu trữ. KHÔNG dùng cho URL hoặc website.")
+    fact_key: Optional[str] = Field(
+        None,
+        description="(Tùy chọn) Khóa phân loại dạng snake_case, ví dụ: 'server_thong_tin'. Nếu bỏ trống tool sẽ tự đoán."
+    )
+    fact_label: Optional[str] = Field(
+        None,
+        description="(Tùy chọn) Nhãn hiển thị đẹp cho nhóm thông tin, ví dụ: 'Server Thông Tin'."
+    )
+    core_query_term: Optional[str] = Field(
+        None,
+        description="(Tùy chọn) Cụm từ khóa chính để cache/tìm kiếm nhanh, ví dụ: 'pass server'."
+    )
     
 class DoiMatKhauSchema(BaseModel):
     email: str = Field(..., description="Email của user cần đổi mật khẩu")
@@ -9257,7 +9271,7 @@ Chỉ trả về 1 số, không giải thích."""
             "tool": xoa_nhac_nho
         },
         "luu_thong_tin": {
-            "rule": "(LƯU - ƯU TIÊN 1) CHỈ DÙNG nếu 'input' BẮT ĐẦU BẰNG 'lưu:', 'note:', 'save:', 'ghi chú:'"
+            "rule": "(LƯU - ƯU TIÊN 1) CHỈ DÙNG nếu 'input' BẮT ĐẦU BẰNG 'lưu:', 'note:', 'save:', 'ghi chú:'."
                     "(Ví dụ: 'lưu: pass server là 123')."
                     "NẾU KHỚP VỚI QUY TẮC NÀY, HÃY CHỌN NGAY LẬP TỨC.",
             "tool": luu_thong_tin
@@ -9461,11 +9475,11 @@ BƯỚC 2: Chọn Tool từ Nhóm tương ứng
 Sau khi đã xác định Ý định ở Bước 1, hãy chọn MỘT tool từ nhóm quy tắc tương ứng dưới đây.
 
 ⚠️ QUAN TRỌNG - KHI GỌI TOOL:
-    - GIỮ NGUYÊN các từ khóa quan trọng từ input gốc của user
-    - TUYỆT ĐỐI KHÔNG được bỏ các từ: "ảnh", "hình", "file", "word", "excel", "pdf"
-    - VD: "cho anh du lich ha noi" → gọi hoi_thong_tin với "anh du lich ha noi" (GIỮ chữ "anh")
-    - VD: "xem ds file word" → gọi hoi_thong_tin với "file word" (GIỮ cả "file" và "word")
-    - Chỉ làm sạch ngữ pháp, KHÔNG bỏ từ khóa quan trọng!
+- GIỮ NGUYÊN các từ khóa quan trọng từ input gốc của user
+- TUYỆT ĐỐI KHÔNG được bỏ các từ: "ảnh", "hình", "file", "word", "excel", "pdf"
+- VD: "cho anh du lich ha noi" → gọi hoi_thong_tin với "anh du lich ha noi" (GIỮ chữ "anh")
+- VD: "xem ds file word" → gọi hoi_thong_tin với "file word" (GIỮ cả "file" và "word")
+- Chỉ làm sạch ngữ pháp, KHÔNG bỏ từ khóa quan trọng!
 
 == NHÓM 'ASKING' ==
 (Nếu Ý định là 'ASKING', chỉ chọn 1 tool từ đây)

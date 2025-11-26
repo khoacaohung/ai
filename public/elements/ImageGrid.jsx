@@ -18,7 +18,7 @@
       downloadName = downloadName + '.' + ext;
     }
     
-    const url = `http://localhost:8001/api/download-file?file_path=${encodeURIComponent(filePath)}&filename=${encodeURIComponent(downloadName)}`;
+    const url = `/api/download-file?file_path=${encodeURIComponent(filePath)}&filename=${encodeURIComponent(downloadName)}`;
     console.log('Download:', downloadName, 'from', filePath);
     
     const link = document.createElement('a');
@@ -35,7 +35,7 @@
     e.stopPropagation();
     if (!confirm('Xoa anh "' + img.name + '"?')) return;
     try {
-      const res = await fetch('http://localhost:8001/api/delete-file', {
+      const res = await fetch('/api/delete-file', {
         method: 'POST',
         headers: {'Content-Type': 'application/json'},
         body: JSON.stringify({ doc_id: img.doc_id, file_path: img.file_path || img.path })

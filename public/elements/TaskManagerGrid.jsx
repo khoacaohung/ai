@@ -78,7 +78,7 @@ export default function TaskManagerGrid() {
     setIsLoading(true);
     
     try {
-      const response = await fetch('http://localhost:8001/api/filter-user-tasks', {
+      const response = await fetch('/api/filter-user-tasks', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({

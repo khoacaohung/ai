@@ -1,0 +1,5 @@
+# LƯU Ý: Nếu lấy kết quả từ mô hình embedding, hãy kiểm tra nếu là bytes thì cần decode UTF-8:
+# result = embedding_model(...)
+# if isinstance(result, bytes):
+#     result = result.decode('utf-8')
+# Áp dụng cho mọi chỗ lấy kết quả embedding để tránh lỗi font tiếng Việt.

@@ -72,7 +72,7 @@ export default function UserGrid() {
         // Fetch tasks and display in popup
         console.log('[UserGrid] Fetching tasks for:', selectedEmail);
         
-        const response = await fetch('http://localhost:8001/api/filter-user-tasks', {
+        const response = await fetch('/api/filter-user-tasks', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({
@@ -100,7 +100,7 @@ export default function UserGrid() {
         }
       } else {
         // Store selection for task creation
-        const storeResponse = await fetch('http://localhost:8001/api/store-selection', {
+        const storeResponse = await fetch('/api/store-selection', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({
@@ -119,7 +119,7 @@ export default function UserGrid() {
       }
     } catch (err) {
       console.error('[UserGrid] Error:', err);
-      alert('❌ Lỗi kết nối:\n' + err.message + '\n\nKiểm tra xem API server (port 8001) đã chạy chưa?');
+      alert('❌ Lỗi kết nối:\n' + err.message + '\n\nKiểm tra xem API server đã chạy chưa?');
     } finally {
       setIsLoading(false);
     }

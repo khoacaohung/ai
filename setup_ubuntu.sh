@@ -112,8 +112,8 @@ POSTGRES_PASSWORD=oshima_pass_2024
 CHAINLIT_AUTH_SECRET=your-secret-key-here
 
 # API Server
-API_SERVER_PORT=8001
-CHAINLIT_PORT=8000
+API_SERVER_PORT=8002
+CHAINLIT_PORT=8003
 
 # Firebase (Optional - for push notifications)
 FIREBASE_CREDENTIALS_PATH=firebase-admin-key.json
@@ -169,7 +169,7 @@ echo "   3. Run: source .venv311/bin/activate"
 echo "   4. Run: python run.py"
 echo ""
 echo "🔗 Access URLs:"
-echo "   - Chainlit UI: http://localhost:8000"
-echo "   - API Server: http://localhost:8001"
+echo "   - Chainlit UI: http://localhost:8003"
+echo "   - API Server: http://localhost:8002"
 echo ""
 echo "=============================================="

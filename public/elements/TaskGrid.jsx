@@ -52,7 +52,7 @@ export default function TaskGrid() {
 
   // Load users on mount
   React.useEffect(() => {
-    fetch('http://localhost:8001/api/get-users')
+    fetch('/api/get-users')
       .then(res => res.json())
       .then(data => {
         if (data.success) {
@@ -136,10 +136,15 @@ export default function TaskGrid() {
     // Priority
     if (filterPriority && task.priority !== filterPriority) return false;
     
-    // Status
+    // Status - Hỗ trợ các status mới: pending_acceptance, in_progress, completed, pending
     if (filterStatus) {
-      if (filterStatus === 'completed' && !task.is_completed) return false;
-      if (filterStatus === 'pending' && task.is_completed) return false;
+      const taskStatus = task.status || (task.is_completed ? 'completed' : 'pending');
+      
+      if (filterStatus === 'completed' && taskStatus !== 'completed' && !task.is_completed) return false;
+      if (filterStatus === 'pending_acceptance' && taskStatus !== 'pending_acceptance') return false;
+      if (filterStatus === 'in_progress' && taskStatus !== 'in_progress') return false;
+      if (filterStatus === 'pending' && taskStatus !== 'pending' && !['pending_acceptance', 'in_progress'].includes(taskStatus)) return false;
+      if (filterStatus === 'not_completed' && (taskStatus === 'completed' || task.is_completed)) return false;
     }
     
     return true;
@@ -162,7 +167,7 @@ export default function TaskGrid() {
     if (!confirm(`Đánh dấu hoàn thành: "${task.title}"?`)) return;
     
       try {
-        const res = await fetch('http://localhost:8001/api/complete-task', {
+        const res = await fetch('/api/complete-task', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({
@@ -188,36 +193,45 @@ export default function TaskGrid() {
   const handleAcknowledge = async (task, e) => {
     e.preventDefault();
     e.stopPropagation();
-    if (!confirm(`Xác nhận nhận task: "${task.title}"?`)) return;
+    if (!confirm(`Xác nhận nhận task: "${task.title}"?\n\nSau khi xác nhận, task sẽ chuyển sang trạng thái "Đang thực hiện".`)) return;
     
     try {
-      const res = await fetch('http://localhost:8001/api/acknowledge-task', {
+      // Sử dụng currentUserEmail từ props (người đang đăng nhập)
+      // Không dùng task.user_email vì đó là người tạo task, không phải người nhận
+      const currentUserEmail = data.currentUserEmail || 'default@local';
+      
+      const res = await fetch('/api/acknowledge-task', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
           task_id: task.id,
-          user_email: task.user_email || 'default@local'
+          user_email: currentUserEmail
         })
       });
 
       if (res.ok) {
-        // Cập nhật acknowledgments trong task
+        // Cập nhật acknowledgments VÀ status trong task
         setTasks(prev => prev.map(t => {
           if (t.id === task.id) {
             const acks = t.acknowledgments || [];
-            const existingAckIndex = acks.findIndex(a => a.user_email === task.user_email);
+            const existingAckIndex = acks.findIndex(a => a.user_email === currentUserEmail);
             
             if (existingAckIndex >= 0) {
-              acks[existingAckIndex] = { ...acks[existingAckIndex], acknowledged: 1 };
+              acks[existingAckIndex] = { ...acks[existingAckIndex], acknowledged: 1, acknowledged_at: new Date().toISOString() };
             } else {
-              acks.push({ user_email: task.user_email, acknowledged: 1 });
+              acks.push({ user_email: currentUserEmail, acknowledged: 1, acknowledged_at: new Date().toISOString() });
             }
             
-            return { ...t, acknowledgments: acks };
+            // Cập nhật status sang 'in_progress'
+            return { 
+              ...t, 
+              acknowledgments: acks,
+              status: 'in_progress'  // QUAN TRỌNG: Cập nhật status
+            };
           }
           return t;
         }));
-        alert('✅ Đã xác nhận nhận task!');
+        alert('✅ Đã xác nhận nhận task! Task đã chuyển sang trạng thái "Đang thực hiện".');
       } else {
         alert('⚠️ Lỗi khi xác nhận');
       }
@@ -233,18 +247,26 @@ export default function TaskGrid() {
       if (!confirm(`Xóa công việc: "${task.title}"?`)) return;
 
       try {
-        const res = await fetch('http://localhost:8001/api/delete-task', {
+        // Gửi assigned_by nếu có (người tạo task), fallback về user_email
+        const deleteUserEmail = task.assigned_by || task.user_email || 'default@local';
+        
+        const res = await fetch('/api/delete-task', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({
             task_id: task.id,
-            user_email: task.user_email || 'default@local'
+            user_email: deleteUserEmail
           })
         });
 
         if (res.ok) {
-          setTasks(prev => prev.filter(t => t.id !== task.id));
-          alert('🗑️ Đã xóa!');
+          const result = await res.json();
+          if (result.success) {
+            setTasks(prev => prev.filter(t => t.id !== task.id));
+            alert('🗑️ Đã xóa!');
+          } else {
+            alert(`⚠️ ${result.message || 'Lỗi khi xóa'}`);
+          }
         } else {
           alert('⚠️ Lỗi khi xóa');
         }
@@ -310,7 +332,7 @@ export default function TaskGrid() {
     
     // Fetch acknowledgment status for assigned users
     if (task.assigned_to) {
-      fetch(`http://localhost:8001/api/task-acknowledgments/${task.id}`)
+      fetch(`/api/task-acknowledgments/${task.id}`)
         .then(res => res.json())
         .then(data => {
           if (data.success) {
@@ -402,7 +424,7 @@ export default function TaskGrid() {
         ? editForm.assigned_to.map(e => e.trim()).filter(Boolean).join(',')
         : '';
       const assignedSet = new Set((editForm.assigned_to || []).map(e => e.trim()).filter(Boolean));
-      const res = await fetch('http://localhost:8001/api/edit-task', {
+      const res = await fetch('/api/edit-task', {
         method: 'POST',
         headers: {'Content-Type': 'application/json'},
         body: JSON.stringify({
@@ -419,21 +441,25 @@ export default function TaskGrid() {
       
       if (res.ok) {
         const result = await res.json();
-        // Update local state
-        setTasks(prev => prev.map(t => 
-          t.id === editForm.task_id ? {
-            ...t,
-            title: editForm.title,
-            description: editForm.description,
-            due_date: editForm.due_date,
-            priority: editForm.priority,
-            tags: editForm.tags.split(',').map(t => t.trim()).filter(t => t),
-            assigned_to: assignedJoined,
-            acknowledgments: (t.acknowledgments || []).filter(ack => assignedSet.has(ack.user_email))
-          } : t
-        ));
-        setEditModal(null);
-        alert('✅ Đã cập nhật!');
+        if (result.success) {
+          // Update local state
+          setTasks(prev => prev.map(t => 
+            t.id === editForm.task_id ? {
+              ...t,
+              title: editForm.title,
+              description: editForm.description,
+              due_date: editForm.due_date,
+              priority: editForm.priority,
+              tags: editForm.tags.split(',').map(t => t.trim()).filter(t => t),
+              assigned_to: assignedJoined,
+              acknowledgments: (t.acknowledgments || []).filter(ack => assignedSet.has(ack.user_email))
+            } : t
+          ));
+          setEditModal(null);
+          alert('✅ Đã cập nhật!');
+        } else {
+          alert(`⚠️ ${result.message || 'Lỗi khi cập nhật'}`);
+        }
       } else {
         alert('⚠️ Lỗi khi cập nhật');
       }
@@ -510,7 +536,7 @@ export default function TaskGrid() {
       }
       .tg-stats {
         display: grid;
-        grid-template-columns: repeat(4, 1fr);
+        grid-template-columns: repeat(5, 1fr);
         gap: 16px;
         margin-bottom: 24px;
       }
@@ -531,6 +557,11 @@ export default function TaskGrid() {
         font-size: 32px;
         font-weight: 700;
         color: white;
+      }
+      @media (max-width: 1024px) {
+        .tg-stats {
+          grid-template-columns: repeat(3, 1fr);
+        }
       }
       @media (max-width: 768px) {
         .tg-stats {
@@ -1077,8 +1108,10 @@ export default function TaskGrid() {
               key: 'input'
             }, [
               React.createElement('option', { value: '', key: 'all' }, 'Tất cả'),
-              React.createElement('option', { value: 'pending', key: 'pend' }, 'Chưa xong'),
-              React.createElement('option', { value: 'completed', key: 'done' }, 'Hoàn thành')
+              React.createElement('option', { value: 'pending_acceptance', key: 'pending_accept' }, '⏳ Chờ xác nhận'),
+              React.createElement('option', { value: 'in_progress', key: 'in_progress' }, '🔄 Đang thực hiện'),
+              React.createElement('option', { value: 'not_completed', key: 'not_done' }, '📋 Chưa hoàn thành'),
+              React.createElement('option', { value: 'completed', key: 'done' }, '✅ Hoàn thành')
             ])
           ])
         ]),
@@ -1126,19 +1159,27 @@ export default function TaskGrid() {
       ]),
       React.createElement('div', { 
         className: 'tg-stat-card', 
-        style: { background: 'linear-gradient(135deg, #f093fb 0%, #f5576c 100%)' },
-        key: 'completed' 
+        style: { background: 'linear-gradient(135deg, #f59e0b 0%, #d97706 100%)' },
+        key: 'pending_acceptance' 
       }, [
-        React.createElement('div', { className: 'tg-stat-label', key: 'l' }, 'Hoàn thành'),
-        React.createElement('div', { className: 'tg-stat-value', key: 'v' }, stats.completed || 0)
+        React.createElement('div', { className: 'tg-stat-label', key: 'l' }, 'Chờ xác nhận'),
+        React.createElement('div', { className: 'tg-stat-value', key: 'v' }, stats.pending_acceptance || 0)
       ]),
       React.createElement('div', { 
         className: 'tg-stat-card', 
         style: { background: 'linear-gradient(135deg, #4facfe 0%, #00f2fe 100%)' },
         key: 'pending' 
       }, [
-        React.createElement('div', { className: 'tg-stat-label', key: 'l' }, 'Chưa xong'),
-        React.createElement('div', { className: 'tg-stat-value', key: 'v' }, stats.pending || 0)
+        React.createElement('div', { className: 'tg-stat-label', key: 'l' }, 'Đang thực hiện'),
+        React.createElement('div', { className: 'tg-stat-value', key: 'v' }, (stats.in_progress || 0) + (stats.pending || 0))
+      ]),
+      React.createElement('div', { 
+        className: 'tg-stat-card', 
+        style: { background: 'linear-gradient(135deg, #f093fb 0%, #f5576c 100%)' },
+        key: 'completed' 
+      }, [
+        React.createElement('div', { className: 'tg-stat-label', key: 'l' }, 'Hoàn thành'),
+        React.createElement('div', { className: 'tg-stat-value', key: 'v' }, stats.completed || 0)
       ]),
       React.createElement('div', { 
         className: 'tg-stat-card', 
@@ -1221,9 +1262,32 @@ export default function TaskGrid() {
               )
             ),
             React.createElement('td', { key: 'status' }, 
-              React.createElement('span', { className: 'tg-status-icon' },
-                task.is_completed ? '✅' : '⏳'
-              )
+              (() => {
+                // Hiển thị status dựa trên task.status
+                const status = task.status || (task.is_completed ? 'completed' : 'pending');
+                
+                if (status === 'completed' || task.is_completed) {
+                  return React.createElement('span', { 
+                    className: 'tg-status-icon',
+                    style: { color: '#10b981' }
+                  }, '✅ Hoàn thành');
+                } else if (status === 'pending_acceptance') {
+                  return React.createElement('span', { 
+                    className: 'tg-status-icon',
+                    style: { color: '#f59e0b', fontWeight: 600 }
+                  }, '⏳ Chờ xác nhận');
+                } else if (status === 'in_progress') {
+                  return React.createElement('span', { 
+                    className: 'tg-status-icon',
+                    style: { color: '#3b82f6' }
+                  }, '🔄 Đang thực hiện');
+                } else {
+                  return React.createElement('span', { 
+                    className: 'tg-status-icon',
+                    style: { color: '#6b7280' }
+                  }, '📋 Chưa bắt đầu');
+                }
+              })()
             ),
             React.createElement('td', { key: 'actions' },
               React.createElement('div', { className: 'tg-actions' }, [
@@ -1233,29 +1297,52 @@ export default function TaskGrid() {
                   key: 'edit'
                 }, '✏️ Sửa'),
                 !task.is_completed && (() => {
-                  // Kiểm tra xem user hiện tại đã xác nhận chưa
-                  const currentUserEmail = task.user_email || 'default@local';
+                  // Lấy thông tin user hiện tại từ props (người đang đăng nhập)
+                  // KHÔNG dùng task.user_email vì đó là người tạo task
+                  const currentUserEmail = data.currentUserEmail || 'default@local';
+                  const taskStatus = task.status || (task.is_completed ? 'completed' : 'pending');
                   const ackStatus = (task.acknowledgments || []).find(a => a.user_email === currentUserEmail);
                   const isAcknowledged = ackStatus && ackStatus.acknowledged;
+                  const isAssignedToMe = task.assigned_to && task.assigned_to.includes(currentUserEmail);
                   
-                  // Nếu task được giao cho user hiện tại và chưa xác nhận
-                  if (task.assigned_to && task.assigned_to.includes(currentUserEmail) && !isAcknowledged) {
-                    // Hiển nút Xác nhận (màu cam)
+                  // LOGIC MỚI: Dựa trên task.status
+                  // 1. Task status = 'pending_acceptance' VÀ user chưa acknowledge → Nút Xác nhận
+                  // 2. Task status = 'in_progress' HOẶC (pending_acceptance nhưng user đã acknowledge) → Nút Hoàn thành
+                  // 3. Task status = 'pending' (task tự tạo, không giao ai) → Nút Hoàn thành
+                  
+                  if (taskStatus === 'pending_acceptance' && isAssignedToMe && !isAcknowledged) {
+                    // HIỂN THỊ NÚT "XÁC NHẬN" (Accept)
                     return React.createElement('button', {
                       className: 'tg-btn tg-btn-acknowledge',
                       onClick: (e) => handleAcknowledge(task, e),
                       key: 'acknowledge',
-                      style: { background: '#f59e0b', color: 'white', display: 'flex', alignItems: 'center', gap: '4px' }
-                    }, [React.createElement('span', { key: 'icon' }, '👍'), 'Xác nhận']);
-                  } else {
-                    // Hiển nút Hoàn thành (màu xanh)
+                      style: { 
+                        background: 'linear-gradient(135deg, #f59e0b 0%, #d97706 100%)', 
+                        color: 'white', 
+                        display: 'flex', 
+                        alignItems: 'center', 
+                        gap: '4px',
+                        fontWeight: 600,
+                        boxShadow: '0 2px 8px rgba(245, 158, 11, 0.3)'
+                      }
+                    }, [React.createElement('span', { key: 'icon' }, '👍'), 'Xác nhận nhận việc']);
+                  } else if (taskStatus === 'in_progress' || taskStatus === 'pending' || isAcknowledged) {
+                    // HIỂN THỊ NÚT "HOÀN THÀNH" (Complete)
                     return React.createElement('button', {
                       className: 'tg-btn tg-btn-complete',
                       onClick: (e) => handleComplete(task, e),
                       key: 'complete',
-                      style: { background: '#10b981', color: 'white', display: 'flex', alignItems: 'center', gap: '4px' }
-                    }, [React.createElement('span', { key: 'icon', style: { filter: 'brightness(0) invert(1)' } }, '✓'), 'Hoàn thành']);
+                      style: { 
+                        background: 'linear-gradient(135deg, #10b981 0%, #059669 100%)', 
+                        color: 'white', 
+                        display: 'flex', 
+                        alignItems: 'center', 
+                        gap: '4px',
+                        boxShadow: '0 2px 8px rgba(16, 185, 129, 0.3)'
+                      }
+                    }, [React.createElement('span', { key: 'icon' }, '✓'), 'Hoàn thành']);
                   }
+                  return null;
                 })(),
                 React.createElement('button', {
                   className: 'tg-btn tg-btn-delete',

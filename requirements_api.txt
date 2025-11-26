@@ -1,0 +1,40 @@
+# requirements_api.txt
+# Dependencies cho API Server (Backend)
+
+# Core Framework
+fastapi>=0.104.0
+uvicorn[standard]>=0.24.0
+pydantic>=2.0.0
+
+# LangChain & AI
+langchain>=0.1.0
+langchain-openai>=0.0.5
+langchain-postgres>=0.0.1
+langchain-core>=0.1.0
+langchain-text-splitters>=0.0.1
+openai>=1.3.0
+
+# Database
+psycopg2-binary>=2.9.9
+pgvector>=0.2.3
+sqlalchemy>=2.0.0
+
+# Embeddings
+torch>=2.0.0
+transformers>=4.30.0
+sentence-transformers>=2.2.2
+
+# Task Scheduling
+apscheduler>=3.10.0
+
+# Utils
+python-dotenv>=1.0.0
+requests>=2.31.0
+pandas>=2.0.0
+python-docx>=0.8.11
+pypdf>=3.17.0
+unidecode>=1.3.0
+pytz>=2023.3
+python-dateutil>=2.8.2
+beautifulsoup4>=4.12.0
+
