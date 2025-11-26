@@ -1164,14 +1164,14 @@ async def on_start_after_login():
         return
 
     print(f"[Session] Đã đăng nhập. Bắt đầu setup cho: {user.identifier}")
-    # --- 🚀 BẮT ĐẦU SỬA LỖI (THÊM 5 DÒNG NÀY VÀO ĐÂY) 🚀 ---
-    # ID này dùng để phân biệt các tab/kết nối của CÙNG 1 user
-    # (Dùng cho Hàng đợi và Nhắc leo thang)
-    internal_session_id = str(uuid.uuid4())
+    # --- 🚀 BẮT ĐẦU SỬA LỖI (DÙNG CHAINLIT SESSION ID) 🚀 ---
+    # Dùng luôn Chainlit session ID thay vì tạo UUID riêng
+    # (Chainlit sẽ dùng ID này để tạo .files/SESSION_ID/)
+    internal_session_id = cl.context.session.id
     cl.user_session.set("chainlit_internal_id", internal_session_id)
-    print(f"✅ [Session] Đã tạo Internal ID (Tab ID): {internal_session_id}")
+    print(f"✅ [Session] Sử dụng Chainlit Session ID: {internal_session_id}")
     
-    # 🔧 FIX: Ensure .files session directory exists
+    # 🔧 FIX: Ensure .files session directory exists (Chainlit sẽ tự tạo khi cần)
     try:
         session_files_dir = os.path.join(".files", internal_session_id)
         os.makedirs(session_files_dir, exist_ok=True)
@@ -1329,10 +1329,18 @@ async def on_chat_resume(thread: dict):
         await cl.Message(content="❌ Lỗi: Không tìm thấy thông tin user khi resume chat.").send()
         return
     
-    # 2. Tạo internal session ID mới cho tab này
-    internal_session_id = str(uuid.uuid4())
+    # 2. Dùng luôn Chainlit session ID
+    internal_session_id = cl.context.session.id
     cl.user_session.set("chainlit_internal_id", internal_session_id)
     print(f"✅ [Chat Resume] Internal ID: {internal_session_id}")
+    
+    # 2.5. Ensure .files session directory exists
+    try:
+        session_files_dir = os.path.join(".files", internal_session_id)
+        os.makedirs(session_files_dir, exist_ok=True)
+        print(f"✅ [Chat Resume] Created files directory: {session_files_dir}")
+    except Exception as e:
+        print(f"⚠️ [Chat Resume] Warning: Could not create files directory: {e}")
     
     # 3. Lấy chat profile từ thread metadata (nếu có)
     metadata = thread.get("metadata", {})
