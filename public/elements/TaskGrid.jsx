@@ -10,7 +10,10 @@ export default function TaskGrid() {
   const [allUsers, setAllUsers] = React.useState([]);
   const [userSearch, setUserSearch] = React.useState('');
   const [activeFormTab, setActiveFormTab] = React.useState('general');
-  
+
+  // API Base URL - use prop or fallback to relative path (for nginx proxy)
+  const apiBaseUrl = data.apiBaseUrl || '';
+
   // Filter states
   const [showFilters, setShowFilters] = React.useState(false);
   const [filterTaskSearch, setFilterTaskSearch] = React.useState('');
@@ -52,7 +55,7 @@ export default function TaskGrid() {
 
   // Load users on mount
   React.useEffect(() => {
-    fetch('/api/get-users')
+    fetch(`${apiBaseUrl}/api/get-users`)
       .then(res => res.json())
       .then(data => {
         if (data.success) {
@@ -60,7 +63,7 @@ export default function TaskGrid() {
         }
       })
       .catch(err => console.error('Failed to load users:', err));
-  }, []);
+  }, [apiBaseUrl]);
 
   // Listen for filter events from TaskFilterPanel
   React.useEffect(() => {
@@ -77,7 +80,7 @@ export default function TaskGrid() {
         setFilterAssignedTo([]);
       }
     };
-    
+
     const handleFilterReset = () => {
       // Reset to initial tasks
       setTasks(initialTasks);
@@ -89,10 +92,10 @@ export default function TaskGrid() {
       setFilterPriority('');
       setFilterStatus('');
     };
-    
+
     window.addEventListener('taskFilterApplied', handleFilterApplied);
     window.addEventListener('taskFilterReset', handleFilterReset);
-    
+
     return () => {
       window.removeEventListener('taskFilterApplied', handleFilterApplied);
       window.removeEventListener('taskFilterReset', handleFilterReset);
@@ -114,7 +117,7 @@ export default function TaskGrid() {
       const desc = (task.description || '').toLowerCase();
       if (!title.includes(query) && !desc.includes(query)) return false;
     }
-    
+
     // Date range
     if (filterFromDate && task.due_date) {
       if (task.due_date < filterFromDate) return false;
@@ -122,31 +125,31 @@ export default function TaskGrid() {
     if (filterToDate && task.due_date) {
       if (task.due_date > filterToDate) return false;
     }
-    
+
     // Created by
     if (filterCreatedBy && task.assigned_by !== filterCreatedBy) return false;
-    
+
     // Assigned to - check if any selected email is in task's assigned list
     if (filterAssignedTo && filterAssignedTo.length > 0) {
       const assignedEmails = task.assigned_to ? task.assigned_to.split(',').map(e => e.trim()) : [];
       const hasMatch = filterAssignedTo.some(selectedEmail => assignedEmails.includes(selectedEmail));
       if (!hasMatch) return false;
     }
-    
+
     // Priority
     if (filterPriority && task.priority !== filterPriority) return false;
-    
+
     // Status - Hỗ trợ các status mới: pending_acceptance, in_progress, completed, pending
     if (filterStatus) {
       const taskStatus = task.status || (task.is_completed ? 'completed' : 'pending');
-      
+
       if (filterStatus === 'completed' && taskStatus !== 'completed' && !task.is_completed) return false;
       if (filterStatus === 'pending_acceptance' && taskStatus !== 'pending_acceptance') return false;
       if (filterStatus === 'in_progress' && taskStatus !== 'in_progress') return false;
       if (filterStatus === 'pending' && taskStatus !== 'pending' && !['pending_acceptance', 'in_progress'].includes(taskStatus)) return false;
       if (filterStatus === 'not_completed' && (taskStatus === 'completed' || task.is_completed)) return false;
     }
-    
+
     return true;
   });
 
@@ -165,42 +168,42 @@ export default function TaskGrid() {
     e.preventDefault();
     e.stopPropagation();
     if (!confirm(`Đánh dấu hoàn thành: "${task.title}"?`)) return;
-    
-      try {
-        const res = await fetch('/api/complete-task', {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({
-            task_id: task.id,
-            user_email: task.user_email || 'default@local'
-          })
-        });
 
-        if (res.ok) {
-          setTasks(prev => prev.map(t => (
-            t.id === task.id ? { ...t, status: 'completed', is_completed: 1 } : t
-          )));
-          alert('✅ Đã đánh dấu hoàn thành!');
-        } else {
-          alert('⚠️ Lỗi khi cập nhật trạng thái');
-        }
-      } catch (err) {
-        console.error('complete-task error:', err);
-        alert('❌ Không thể kết nối server');
+    try {
+      const res = await fetch(`${apiBaseUrl}/api/complete-task`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          task_id: task.id,
+          user_email: task.user_email || 'default@local'
+        })
+      });
+
+      if (res.ok) {
+        setTasks(prev => prev.map(t => (
+          t.id === task.id ? { ...t, status: 'completed', is_completed: 1 } : t
+        )));
+        alert('✅ Đã đánh dấu hoàn thành!');
+      } else {
+        alert('⚠️ Lỗi khi cập nhật trạng thái');
       }
-    };
+    } catch (err) {
+      console.error('complete-task error:', err);
+      alert('❌ Không thể kết nối server');
+    }
+  };
 
   const handleAcknowledge = async (task, e) => {
     e.preventDefault();
     e.stopPropagation();
     if (!confirm(`Xác nhận nhận task: "${task.title}"?\n\nSau khi xác nhận, task sẽ chuyển sang trạng thái "Đang thực hiện".`)) return;
-    
+
     try {
       // Sử dụng currentUserEmail từ props (người đang đăng nhập)
       // Không dùng task.user_email vì đó là người tạo task, không phải người nhận
       const currentUserEmail = data.currentUserEmail || 'default@local';
-      
-      const res = await fetch('/api/acknowledge-task', {
+
+      const res = await fetch(`${apiBaseUrl}/api/acknowledge-task`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
@@ -215,16 +218,16 @@ export default function TaskGrid() {
           if (t.id === task.id) {
             const acks = t.acknowledgments || [];
             const existingAckIndex = acks.findIndex(a => a.user_email === currentUserEmail);
-            
+
             if (existingAckIndex >= 0) {
               acks[existingAckIndex] = { ...acks[existingAckIndex], acknowledged: 1, acknowledged_at: new Date().toISOString() };
             } else {
               acks.push({ user_email: currentUserEmail, acknowledged: 1, acknowledged_at: new Date().toISOString() });
             }
-            
+
             // Cập nhật status sang 'in_progress'
-            return { 
-              ...t, 
+            return {
+              ...t,
               acknowledgments: acks,
               status: 'in_progress'  // QUAN TRỌNG: Cập nhật status
             };
@@ -241,77 +244,85 @@ export default function TaskGrid() {
     }
   };
 
-    const handleDelete = async (task, e) => {
-      e.preventDefault();
-      e.stopPropagation();
-      if (!confirm(`Xóa công việc: "${task.title}"?`)) return;
+  const handleDelete = async (task, e) => {
+    e.preventDefault();
+    e.stopPropagation();
+    if (!confirm(`Xóa công việc: "${task.title}"?`)) return;
 
-      try {
-        // Gửi assigned_by nếu có (người tạo task), fallback về user_email
-        const deleteUserEmail = task.assigned_by || task.user_email || 'default@local';
-        
-        const res = await fetch('/api/delete-task', {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({
-            task_id: task.id,
-            user_email: deleteUserEmail
-          })
-        });
+    try {
+      // Gửi assigned_by nếu có (người tạo task), fallback về user_email
+      const deleteUserEmail = task.assigned_by || task.user_email || 'default@local';
 
-        if (res.ok) {
-          const result = await res.json();
-          if (result.success) {
-            setTasks(prev => prev.filter(t => t.id !== task.id));
-            alert('🗑️ Đã xóa!');
-          } else {
-            alert(`⚠️ ${result.message || 'Lỗi khi xóa'}`);
-          }
+      const res = await fetch(`${apiBaseUrl}/api/delete-task`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          task_id: task.id,
+          user_email: deleteUserEmail
+        })
+      });
+
+      if (res.ok) {
+        const result = await res.json();
+        if (result.success) {
+          setTasks(prev => prev.filter(t => t.id !== task.id));
+          alert('🗑️ Đã xóa!');
         } else {
-          alert('⚠️ Lỗi khi xóa');
+          alert(`⚠️ ${result.message || 'Lỗi khi xóa'}`);
         }
-      } catch (err) {
-        console.error('delete-task error:', err);
-        alert('❌ Không thể kết nối server');
+      } else {
+        alert('⚠️ Lỗi khi xóa');
       }
-    };
+    } catch (err) {
+      console.error('delete-task error:', err);
+      alert('❌ Không thể kết nối server');
+    }
+  };
 
   const openEditModal = (task, e) => {
     e.preventDefault();
     e.stopPropagation();
-    
+
     // Parse recurrence_rule
     let recurrence = { freq: 'once', interval: 1, byday: [], bymonthday: [], type: 'repeat', count: '', until: '' };
+
+    // Handle recurrence_rule
     if (task.recurrence_rule) {
       const rule = task.recurrence_rule.toUpperCase();
-      
-      // Parse each part
-      const parts = rule.split(';');
-      parts.forEach(part => {
-        if (part.includes('TYPE:')) {
-          const type = part.split(':')[1];
-          recurrence.type = type.toLowerCase();
-        }
-        else if (part.includes('FREQ=')) {
-          const freq = part.split('=')[1];
-          recurrence.freq = freq.toLowerCase();
-        }
-        else if (part.includes('INTERVAL=')) {
-          recurrence.interval = parseInt(part.split('=')[1]) || 1;
-        }
-        else if (part.includes('BYDAY=')) {
-          const days = part.split('=')[1].split(',');
-          recurrence.byday = days;
-        }
-        else if (part.includes('COUNT=')) {
-          recurrence.count = part.split('=')[1];
-        }
-        else if (part.includes('UNTIL=')) {
-          recurrence.until = part.split('=')[1];
-        }
-      });
+
+      // If rule is 'ONCE' or 'once', keep default 'once' freq
+      if (rule === 'ONCE') {
+        recurrence.freq = 'once';
+        recurrence.type = 'repeat'; // Default type for 'once'
+      } else {
+        // Parse RRULE format
+        const parts = rule.split(';');
+        parts.forEach(part => {
+          if (part.includes('TYPE:')) {
+            const type = part.split(':')[1];
+            recurrence.type = type.toLowerCase();
+          }
+          else if (part.includes('FREQ=')) {
+            const freq = part.split('=')[1];
+            recurrence.freq = freq.toLowerCase();
+          }
+          else if (part.includes('INTERVAL=')) {
+            recurrence.interval = parseInt(part.split('=')[1]) || 1;
+          }
+          else if (part.includes('BYDAY=')) {
+            const days = part.split('=')[1].split(',');
+            recurrence.byday = days;
+          }
+          else if (part.includes('COUNT=')) {
+            recurrence.count = part.split('=')[1];
+          }
+          else if (part.includes('UNTIL=')) {
+            recurrence.until = part.split('=')[1];
+          }
+        });
+      }
     }
-    
+
     setEditForm({
       task_id: task.id,
       title: task.title,
@@ -329,10 +340,10 @@ export default function TaskGrid() {
       acknowledgments: task.acknowledgments || []
     });
     setUserSearch(''); // Reset search
-    
+
     // Fetch acknowledgment status for assigned users
     if (task.assigned_to) {
-      fetch(`/api/task-acknowledgments/${task.id}`)
+      fetch(`${apiBaseUrl}/api/task-acknowledgments/${task.id}`)
         .then(res => res.json())
         .then(data => {
           if (data.success) {
@@ -348,7 +359,7 @@ export default function TaskGrid() {
         })
         .catch(err => console.error('Error fetching acknowledgments:', err));
     }
-    
+
     setEditModal(task);
   };
 
@@ -385,50 +396,66 @@ export default function TaskGrid() {
 
   const filteredUsers = allUsers.filter(user => {
     const searchLower = userSearch.toLowerCase();
-    return user.name.toLowerCase().includes(searchLower) || 
-           user.email.toLowerCase().includes(searchLower);
+    return user.name.toLowerCase().includes(searchLower) ||
+      user.email.toLowerCase().includes(searchLower);
   });
 
   const handleEditSubmit = async (e) => {
     e.preventDefault();
-    
+    console.log('📝 [handleEditSubmit] Starting...', editForm);
+
     // Build recurrence_rule
     let recurrence_rule = null;
     if (editForm.recurrence_freq !== 'once') {
       const parts = [];
-      
+
       // Add type (repeat or remind)
       parts.push(`TYPE:${editForm.recurrence_type.toUpperCase()}`);
-      
+
       parts.push(`FREQ=${editForm.recurrence_freq.toUpperCase()}`);
-      
+
       if (editForm.recurrence_interval > 1) {
         parts.push(`INTERVAL=${editForm.recurrence_interval}`);
       }
-      
+
       if (editForm.recurrence_freq === 'weekly' && editForm.recurrence_byday.length > 0) {
         parts.push(`BYDAY=${editForm.recurrence_byday.join(',')}`);
       }
-      
+
       if (editForm.recurrence_count) {
         parts.push(`COUNT=${editForm.recurrence_count}`);
       } else if (editForm.recurrence_until) {
         parts.push(`UNTIL=${editForm.recurrence_until}`);
       }
-      
+
       recurrence_rule = parts.join(';');
+    } else {
+      // freq = once, set recurrence_rule = 'once' hoặc null tuỳ nhu cầu
+      recurrence_rule = 'once';
     }
-    
+
+    console.log('📝 [handleEditSubmit] recurrence_rule:', recurrence_rule);
+    console.log('📝 [handleEditSubmit] apiBaseUrl:', apiBaseUrl);
+
     try {
       const assignedJoined = editForm.assigned_to && editForm.assigned_to.length
         ? editForm.assigned_to.map(e => e.trim()).filter(Boolean).join(',')
         : '';
       const assignedSet = new Set((editForm.assigned_to || []).map(e => e.trim()).filter(Boolean));
-      const res = await fetch('/api/edit-task', {
+      const currentUserEmail = data.currentUserEmail || 'default@local';
+
+      console.log('📝 [handleEditSubmit] Calling API with:', {
+        task_id: editForm.task_id,
+        user_email: currentUserEmail,
+        recurrence_rule: recurrence_rule
+      });
+
+      const res = await fetch(`${apiBaseUrl}/api/edit-task`, {
         method: 'POST',
-        headers: {'Content-Type': 'application/json'},
+        headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
           task_id: editForm.task_id,
+          user_email: currentUserEmail,
           title: editForm.title,
           description: editForm.description,
           due_date: convertFromDatetimeLocal(editForm.due_date), // Convert back to dd/mm/yyyy format
@@ -438,12 +465,15 @@ export default function TaskGrid() {
           recurrence_rule: recurrence_rule
         })
       });
-      
+
+      console.log('📝 [handleEditSubmit] Response status:', res.status, res.ok);
+
       if (res.ok) {
         const result = await res.json();
+        console.log('📝 [handleEditSubmit] Response data:', result);
         if (result.success) {
           // Update local state
-          setTasks(prev => prev.map(t => 
+          setTasks(prev => prev.map(t =>
             t.id === editForm.task_id ? {
               ...t,
               title: editForm.title,
@@ -452,6 +482,7 @@ export default function TaskGrid() {
               priority: editForm.priority,
               tags: editForm.tags.split(',').map(t => t.trim()).filter(t => t),
               assigned_to: assignedJoined,
+              recurrence_rule: recurrence_rule,
               acknowledgments: (t.acknowledgments || []).filter(ack => assignedSet.has(ack.user_email))
             } : t
           ));
@@ -461,9 +492,11 @@ export default function TaskGrid() {
           alert(`⚠️ ${result.message || 'Lỗi khi cập nhật'}`);
         }
       } else {
+        console.log('📝 [handleEditSubmit] Response not ok:', res.status);
         alert('⚠️ Lỗi khi cập nhật');
       }
     } catch (err) {
+      console.error('📝 [handleEditSubmit] Error:', err);
       alert('❌ Không thể kết nối server');
     }
   };
@@ -825,24 +858,24 @@ export default function TaskGrid() {
       }
       .tg-btn-cancel:hover { background: #d1d5db; }
     `),
-    
+
     // Title
-    React.createElement('h3', { 
-      style: { fontSize: '22px', fontWeight: 700, marginBottom: '20px', color: '#1f2937' }, 
-      key: 'title' 
+    React.createElement('h3', {
+      style: { fontSize: '22px', fontWeight: 700, marginBottom: '20px', color: '#1f2937' },
+      key: 'title'
     }, title),
-    
+
     // Filter Panel (collapsible)
-    React.createElement('div', { 
-      style: { 
-        background: 'white', 
-        borderRadius: '12px', 
-        padding: '15px', 
+    React.createElement('div', {
+      style: {
+        background: 'white',
+        borderRadius: '12px',
+        padding: '15px',
         marginBottom: '20px',
         border: '1px solid #e5e7eb',
         boxShadow: '0 1px 3px rgba(0,0,0,0.1)'
-      }, 
-      key: 'filters' 
+      },
+      key: 'filters'
     }, [
       // Filter Toggle Button
       React.createElement('button', {
@@ -865,17 +898,17 @@ export default function TaskGrid() {
         React.createElement('span', { key: 'text' }, '🔍 Bộ lọc'),
         React.createElement('span', { key: 'icon' }, showFilters ? '▼' : '▶')
       ]),
-      
+
       // Filter Form (shown when showFilters is true)
-      showFilters && React.createElement('div', { 
+      showFilters && React.createElement('div', {
         style: { marginTop: '15px' },
         key: 'form'
       }, [
         // Filter Grid
-        React.createElement('div', { 
-          style: { 
-            display: 'grid', 
-            gridTemplateColumns: 'repeat(auto-fit, minmax(200px, 1fr))', 
+        React.createElement('div', {
+          style: {
+            display: 'grid',
+            gridTemplateColumns: 'repeat(auto-fit, minmax(200px, 1fr))',
             gap: '12px',
             marginBottom: '15px'
           },
@@ -883,7 +916,7 @@ export default function TaskGrid() {
         }, [
           // Task Search
           React.createElement('div', { key: 'search' }, [
-            React.createElement('label', { 
+            React.createElement('label', {
               style: { display: 'block', fontSize: '12px', fontWeight: 600, marginBottom: '5px', color: '#374151' },
               key: 'label'
             }, 'Tìm task'),
@@ -903,10 +936,10 @@ export default function TaskGrid() {
               key: 'input'
             })
           ]),
-          
+
           // From Date
           React.createElement('div', { key: 'from' }, [
-            React.createElement('label', { 
+            React.createElement('label', {
               style: { display: 'block', fontSize: '12px', fontWeight: 600, marginBottom: '5px', color: '#374151' },
               key: 'label'
             }, 'Từ ngày'),
@@ -925,10 +958,10 @@ export default function TaskGrid() {
               key: 'input'
             })
           ]),
-          
+
           // To Date
           React.createElement('div', { key: 'to' }, [
-            React.createElement('label', { 
+            React.createElement('label', {
               style: { display: 'block', fontSize: '12px', fontWeight: 600, marginBottom: '5px', color: '#374151' },
               key: 'label'
             }, 'Đến ngày'),
@@ -947,10 +980,10 @@ export default function TaskGrid() {
               key: 'input'
             })
           ]),
-          
+
           // Created By
           React.createElement('div', { key: 'creator' }, [
-            React.createElement('label', { 
+            React.createElement('label', {
               style: { display: 'block', fontSize: '12px', fontWeight: 600, marginBottom: '5px', color: '#374151' },
               key: 'label'
             }, 'Người tạo'),
@@ -969,14 +1002,14 @@ export default function TaskGrid() {
             }, [
               React.createElement('option', { value: '', key: 'all' }, 'Tất cả'),
               ...allUsers.map((user, idx) =>
-                React.createElement('option', { 
-                  value: user.email, 
-                  key: idx 
+                React.createElement('option', {
+                  value: user.email,
+                  key: idx
                 }, user.name || user.email.split('@')[0])
               )
             ])
           ]),
-          
+
           // Assigned To (Multi-select with checkboxes)
           React.createElement('div', { key: 'assigned' }, [
             React.createElement('label', {
@@ -1019,7 +1052,7 @@ export default function TaskGrid() {
                 React.createElement('input', {
                   type: 'checkbox',
                   checked: filterAssignedTo.length === 0,
-                  onChange: () => {},
+                  onChange: () => { },
                   style: { marginRight: '8px', cursor: 'pointer' },
                   key: 'checkbox'
                 }),
@@ -1052,7 +1085,7 @@ export default function TaskGrid() {
                     React.createElement('input', {
                       type: 'checkbox',
                       checked: isSelected,
-                      onChange: () => {},
+                      onChange: () => { },
                       style: { marginRight: '8px', cursor: 'pointer' },
                       key: 'checkbox'
                     }),
@@ -1061,10 +1094,10 @@ export default function TaskGrid() {
                 })
             ])
           ]),
-          
+
           // Priority
           React.createElement('div', { key: 'priority' }, [
-            React.createElement('label', { 
+            React.createElement('label', {
               style: { display: 'block', fontSize: '12px', fontWeight: 600, marginBottom: '5px', color: '#374151' },
               key: 'label'
             }, 'Ưu tiên'),
@@ -1087,10 +1120,10 @@ export default function TaskGrid() {
               React.createElement('option', { value: 'low', key: 'low' }, 'Thấp')
             ])
           ]),
-          
+
           // Status
           React.createElement('div', { key: 'status' }, [
-            React.createElement('label', { 
+            React.createElement('label', {
               style: { display: 'block', fontSize: '12px', fontWeight: 600, marginBottom: '5px', color: '#374151' },
               key: 'label'
             }, 'Trạng thái'),
@@ -1115,7 +1148,7 @@ export default function TaskGrid() {
             ])
           ])
         ]),
-        
+
         // Reset Button
         React.createElement('button', {
           onClick: handleResetFilters,
@@ -1131,13 +1164,13 @@ export default function TaskGrid() {
           },
           key: 'reset'
         }, '🔄 Reset filter'),
-        
+
         // Filter Info
-        React.createElement('div', { 
-          style: { 
-            marginTop: '10px', 
-            padding: '8px 12px', 
-            background: '#f3f4f6', 
+        React.createElement('div', {
+          style: {
+            marginTop: '10px',
+            padding: '8px 12px',
+            background: '#f3f4f6',
             borderRadius: '6px',
             fontSize: '13px',
             color: '#374151'
@@ -1146,54 +1179,54 @@ export default function TaskGrid() {
         }, `Đang hiển thị: ${filteredTasks.length} / ${tasks.length} task`)
       ])
     ]),
-    
+
     // Stats Cards
     React.createElement('div', { className: 'tg-stats', key: 'stats' }, [
-      React.createElement('div', { 
-        className: 'tg-stat-card', 
+      React.createElement('div', {
+        className: 'tg-stat-card',
         style: { background: 'linear-gradient(135deg, #667eea 0%, #764ba2 100%)' },
-        key: 'total' 
+        key: 'total'
       }, [
         React.createElement('div', { className: 'tg-stat-label', key: 'l' }, 'Tổng'),
         React.createElement('div', { className: 'tg-stat-value', key: 'v' }, stats.total || 0)
       ]),
-      React.createElement('div', { 
-        className: 'tg-stat-card', 
+      React.createElement('div', {
+        className: 'tg-stat-card',
         style: { background: 'linear-gradient(135deg, #f59e0b 0%, #d97706 100%)' },
-        key: 'pending_acceptance' 
+        key: 'pending_acceptance'
       }, [
         React.createElement('div', { className: 'tg-stat-label', key: 'l' }, 'Chờ xác nhận'),
         React.createElement('div', { className: 'tg-stat-value', key: 'v' }, stats.pending_acceptance || 0)
       ]),
-      React.createElement('div', { 
-        className: 'tg-stat-card', 
+      React.createElement('div', {
+        className: 'tg-stat-card',
         style: { background: 'linear-gradient(135deg, #4facfe 0%, #00f2fe 100%)' },
-        key: 'pending' 
+        key: 'pending'
       }, [
         React.createElement('div', { className: 'tg-stat-label', key: 'l' }, 'Đang thực hiện'),
         React.createElement('div', { className: 'tg-stat-value', key: 'v' }, (stats.in_progress || 0) + (stats.pending || 0))
       ]),
-      React.createElement('div', { 
-        className: 'tg-stat-card', 
+      React.createElement('div', {
+        className: 'tg-stat-card',
         style: { background: 'linear-gradient(135deg, #f093fb 0%, #f5576c 100%)' },
-        key: 'completed' 
+        key: 'completed'
       }, [
         React.createElement('div', { className: 'tg-stat-label', key: 'l' }, 'Hoàn thành'),
         React.createElement('div', { className: 'tg-stat-value', key: 'v' }, stats.completed || 0)
       ]),
-      React.createElement('div', { 
-        className: 'tg-stat-card', 
+      React.createElement('div', {
+        className: 'tg-stat-card',
         style: { background: 'linear-gradient(135deg, #fa709a 0%, #fee140 100%)' },
-        key: 'high' 
+        key: 'high'
       }, [
         React.createElement('div', { className: 'tg-stat-label', key: 'l' }, 'Ưu tiên cao'),
         React.createElement('div', { className: 'tg-stat-value', key: 'v' }, stats.high_priority || 0)
       ])
     ]),
-    
+
     // Table
     React.createElement('table', { className: 'tg-table', key: 'table' }, [
-      React.createElement('thead', { key: 'thead' }, 
+      React.createElement('thead', { key: 'thead' },
         React.createElement('tr', {}, [
           React.createElement('th', { key: 'id' }, 'ID'),
           React.createElement('th', { key: 'title' }, 'Tiêu đề'),
@@ -1210,18 +1243,18 @@ export default function TaskGrid() {
       React.createElement('tbody', { key: 'tbody' },
         filteredTasks.map((task, idx) => {
           const priorityColor = priorityColors[task.priority] || priorityColors.medium;
-          
+
           // Parse recurrence display
           let recurDisplay = '⚪ Một lần';
           if (task.recurrence_rule) {
             const rule = task.recurrence_rule.toLowerCase();
             let typeIcon = '🔁'; // Default: repeat
-            
+
             // Check type
             if (rule.includes('type:remind')) {
               typeIcon = '🔔'; // remind
             }
-            
+
             if (rule.includes('daily')) recurDisplay = `${typeIcon} Hàng ngày`;
             else if (rule.includes('weekly')) recurDisplay = `${typeIcon} Hàng tuần`;
             else if (rule.includes('monthly')) recurDisplay = `${typeIcon} Hàng tháng`;
@@ -1229,60 +1262,60 @@ export default function TaskGrid() {
             else if (rule.includes('hourly')) recurDisplay = `${typeIcon} Theo giờ`;
             else if (rule.includes('minutely')) recurDisplay = `${typeIcon} Theo phút`;
           }
-          
+
           return React.createElement('tr', { key: idx }, [
             React.createElement('td', { key: 'id' }, task.id),
             React.createElement('td', { key: 'title', style: { fontWeight: 500 } }, task.title),
-            React.createElement('td', { key: 'creator', style: { fontSize: '12px' } }, 
+            React.createElement('td', { key: 'creator', style: { fontSize: '12px' } },
               task.assigned_by_name || (task.assigned_by ? task.assigned_by.split('@')[0] : '-')
             ),
             React.createElement('td', { key: 'due' }, task.due_date || '-'),
-            React.createElement('td', { key: 'assign', style: { fontSize: '12px' } }, 
-              task.assigned_to 
+            React.createElement('td', { key: 'assign', style: { fontSize: '12px' } },
+              task.assigned_to
                 ? task.assigned_to.split(',').map(email => {
-                    const user = allUsers.find(u => u.email === email.trim());
-                    const userName = user ? user.name : email.split('@')[0];
-                    const ackStatus = (task.acknowledgments || []).find(a => a.user_email === email.trim());
-                    const isAcknowledged = ackStatus && ackStatus.acknowledged;
-                    
-                    return userName + (isAcknowledged ? ' ✅' : '');
-                  }).join(', ')
+                  const user = allUsers.find(u => u.email === email.trim());
+                  const userName = user ? user.name : email.split('@')[0];
+                  const ackStatus = (task.acknowledgments || []).find(a => a.user_email === email.trim());
+                  const isAcknowledged = ackStatus && ackStatus.acknowledged;
+
+                  return userName + (isAcknowledged ? ' ✅' : '');
+                }).join(', ')
                 : '-'
             ),
             React.createElement('td', { key: 'recur', style: { fontSize: '12px' } }, recurDisplay),
-            React.createElement('td', { key: 'priority' }, 
-              React.createElement('span', { 
+            React.createElement('td', { key: 'priority' },
+              React.createElement('span', {
                 className: 'tg-priority',
                 style: { background: priorityColor }
               }, (task.priority || 'medium').toUpperCase())
             ),
-            React.createElement('td', { key: 'tags' }, 
-              (task.tags || []).map((tag, i) => 
+            React.createElement('td', { key: 'tags' },
+              (task.tags || []).map((tag, i) =>
                 React.createElement('span', { className: 'tg-tag', key: i }, tag)
               )
             ),
-            React.createElement('td', { key: 'status' }, 
+            React.createElement('td', { key: 'status' },
               (() => {
                 // Hiển thị status dựa trên task.status
                 const status = task.status || (task.is_completed ? 'completed' : 'pending');
-                
+
                 if (status === 'completed' || task.is_completed) {
-                  return React.createElement('span', { 
+                  return React.createElement('span', {
                     className: 'tg-status-icon',
                     style: { color: '#10b981' }
                   }, '✅ Hoàn thành');
                 } else if (status === 'pending_acceptance') {
-                  return React.createElement('span', { 
+                  return React.createElement('span', {
                     className: 'tg-status-icon',
                     style: { color: '#f59e0b', fontWeight: 600 }
                   }, '⏳ Chờ xác nhận');
                 } else if (status === 'in_progress') {
-                  return React.createElement('span', { 
+                  return React.createElement('span', {
                     className: 'tg-status-icon',
                     style: { color: '#3b82f6' }
                   }, '🔄 Đang thực hiện');
                 } else {
-                  return React.createElement('span', { 
+                  return React.createElement('span', {
                     className: 'tg-status-icon',
                     style: { color: '#6b7280' }
                   }, '📋 Chưa bắt đầu');
@@ -1304,23 +1337,23 @@ export default function TaskGrid() {
                   const ackStatus = (task.acknowledgments || []).find(a => a.user_email === currentUserEmail);
                   const isAcknowledged = ackStatus && ackStatus.acknowledged;
                   const isAssignedToMe = task.assigned_to && task.assigned_to.includes(currentUserEmail);
-                  
+
                   // LOGIC MỚI: Dựa trên task.status
                   // 1. Task status = 'pending_acceptance' VÀ user chưa acknowledge → Nút Xác nhận
                   // 2. Task status = 'in_progress' HOẶC (pending_acceptance nhưng user đã acknowledge) → Nút Hoàn thành
                   // 3. Task status = 'pending' (task tự tạo, không giao ai) → Nút Hoàn thành
-                  
+
                   if (taskStatus === 'pending_acceptance' && isAssignedToMe && !isAcknowledged) {
                     // HIỂN THỊ NÚT "XÁC NHẬN" (Accept)
                     return React.createElement('button', {
                       className: 'tg-btn tg-btn-acknowledge',
                       onClick: (e) => handleAcknowledge(task, e),
                       key: 'acknowledge',
-                      style: { 
-                        background: 'linear-gradient(135deg, #f59e0b 0%, #d97706 100%)', 
-                        color: 'white', 
-                        display: 'flex', 
-                        alignItems: 'center', 
+                      style: {
+                        background: 'linear-gradient(135deg, #f59e0b 0%, #d97706 100%)',
+                        color: 'white',
+                        display: 'flex',
+                        alignItems: 'center',
                         gap: '4px',
                         fontWeight: 600,
                         boxShadow: '0 2px 8px rgba(245, 158, 11, 0.3)'
@@ -1332,11 +1365,11 @@ export default function TaskGrid() {
                       className: 'tg-btn tg-btn-complete',
                       onClick: (e) => handleComplete(task, e),
                       key: 'complete',
-                      style: { 
-                        background: 'linear-gradient(135deg, #10b981 0%, #059669 100%)', 
-                        color: 'white', 
-                        display: 'flex', 
-                        alignItems: 'center', 
+                      style: {
+                        background: 'linear-gradient(135deg, #10b981 0%, #059669 100%)',
+                        color: 'white',
+                        display: 'flex',
+                        alignItems: 'center',
                         gap: '4px',
                         boxShadow: '0 2px 8px rgba(16, 185, 129, 0.3)'
                       }
@@ -1356,141 +1389,141 @@ export default function TaskGrid() {
         })
       )
     ]),
-    
+
     // Edit Modal
     editModal && React.createElement('div', {
       className: 'tg-modal-overlay',
       onClick: () => setEditModal(null),
       key: 'modal'
-    }, 
+    },
       React.createElement('div', {
         className: 'tg-modal',
         onClick: (e) => e.stopPropagation()
       }, [
-        React.createElement('div', { className: 'tg-modal-title', key: 'title' }, 
+        React.createElement('div', { className: 'tg-modal-title', key: 'title' },
           `✏️ Sửa công việc #${editModal.id}`
         ),
         React.createElement('div', { className: 'tg-modal-body', key: 'body' },
           React.createElement('form', { onSubmit: handleEditSubmit, id: 'edit-task-form', key: 'form' }, [
-          // Row 1: Title + Due Date
-          React.createElement('div', { className: 'tg-form-row', key: 'row1' }, [
-            React.createElement('div', { className: 'tg-form-group', key: 'title' }, [
-              React.createElement('label', { className: 'tg-form-label', key: 'l' }, '📝 Tiêu đề'),
-              React.createElement('input', {
-                className: 'tg-form-input',
-                type: 'text',
-                value: editForm.title,
-                onChange: (e) => setEditForm({...editForm, title: e.target.value}),
-                key: 'i'
-              })
-            ]),
-            React.createElement('div', { className: 'tg-form-group', key: 'due' }, [
-              React.createElement('label', { className: 'tg-form-label', key: 'l' }, '⏰ Thời hạn (Ngày & Giờ)'),
-              React.createElement('input', {
-                className: 'tg-form-input',
-                type: 'datetime-local',
-                value: editForm.due_date,
-                onChange: (e) => setEditForm({...editForm, due_date: e.target.value}),
-                key: 'i'
-              })
-            ])
-          ]),
-          
-          // Row 2: Description (full width)
-          React.createElement('div', { className: 'tg-form-group', key: 'desc' }, [
-            React.createElement('label', { className: 'tg-form-label', key: 'l' }, '📄 Mô tả'),
-            React.createElement('textarea', {
-              className: 'tg-form-textarea',
-              value: editForm.description,
-              onChange: (e) => setEditForm({...editForm, description: e.target.value}),
-              style: { minHeight: '60px' },
-              key: 'i'
-            })
-          ]),
-          
-          // Row 3: Priority + Tags
-          React.createElement('div', { className: 'tg-form-row', key: 'row3' }, [
-            React.createElement('div', { className: 'tg-form-group', key: 'priority' }, [
-              React.createElement('label', { className: 'tg-form-label', key: 'l' }, '🎯 Priority'),
-              React.createElement('select', {
-                className: 'tg-form-select',
-                value: editForm.priority,
-                onChange: (e) => setEditForm({...editForm, priority: e.target.value}),
-                key: 'i'
-              }, [
-                React.createElement('option', { value: 'low', key: 'low' }, 'LOW'),
-                React.createElement('option', { value: 'medium', key: 'med' }, 'MEDIUM'),
-                React.createElement('option', { value: 'high', key: 'high' }, 'HIGH')
+            // Row 1: Title + Due Date
+            React.createElement('div', { className: 'tg-form-row', key: 'row1' }, [
+              React.createElement('div', { className: 'tg-form-group', key: 'title' }, [
+                React.createElement('label', { className: 'tg-form-label', key: 'l' }, '📝 Tiêu đề'),
+                React.createElement('input', {
+                  className: 'tg-form-input',
+                  type: 'text',
+                  value: editForm.title,
+                  onChange: (e) => setEditForm({ ...editForm, title: e.target.value }),
+                  key: 'i'
+                })
+              ]),
+              React.createElement('div', { className: 'tg-form-group', key: 'due' }, [
+                React.createElement('label', { className: 'tg-form-label', key: 'l' }, '⏰ Thời hạn (Ngày & Giờ)'),
+                React.createElement('input', {
+                  className: 'tg-form-input',
+                  type: 'datetime-local',
+                  value: editForm.due_date,
+                  onChange: (e) => setEditForm({ ...editForm, due_date: e.target.value }),
+                  key: 'i'
+                })
               ])
             ]),
-            React.createElement('div', { className: 'tg-form-group', key: 'tags' }, [
-              React.createElement('label', { className: 'tg-form-label', key: 'l' }, '🏷️ Tags (cách nhau bởi dấu phẩy)'),
-              React.createElement('input', {
-                className: 'tg-form-input',
-                type: 'text',
-                value: editForm.tags,
-                onChange: (e) => setEditForm({...editForm, tags: e.target.value}),
-                placeholder: 'work, urgent, meeting',
+
+            // Row 2: Description (full width)
+            React.createElement('div', { className: 'tg-form-group', key: 'desc' }, [
+              React.createElement('label', { className: 'tg-form-label', key: 'l' }, '📄 Mô tả'),
+              React.createElement('textarea', {
+                className: 'tg-form-textarea',
+                value: editForm.description,
+                onChange: (e) => setEditForm({ ...editForm, description: e.target.value }),
+                style: { minHeight: '60px' },
                 key: 'i'
               })
-            ])
-          ]),
-          
-          // Row 4: Assign Users (full width)
-          React.createElement('div', { className: 'tg-form-group', key: 'assign' }, [
-            React.createElement('label', { className: 'tg-form-label', key: 'l' }, '👥 Giao cho (Multi-select)'),
-            React.createElement('div', { 
-              style: { fontSize: '11px', color: '#6b7280', marginBottom: '6px' }, 
-              key: 'help' 
-            }, 'Tìm kiếm và chọn nhiều người cùng lúc'),
-            
-            // Search box
-            React.createElement('div', { className: 'tg-user-select-container', key: 'container' }, [
-              React.createElement('input', {
-                className: 'tg-user-search',
-                type: 'text',
-                placeholder: '🔍 Tìm kiếm theo tên hoặc email...',
-                value: userSearch,
-                onChange: (e) => setUserSearch(e.target.value),
-                key: 'search'
-              }),
-              
-              // User list with checkboxes
-              React.createElement('div', { className: 'tg-user-list', key: 'list' },
-                filteredUsers.map(user => {
-                  const isSelected = (editForm.assigned_to || []).includes(user.email);
-                  return React.createElement('div', {
-                    className: 'tg-user-item',
-                    key: user.email,
-                    onClick: () => toggleUserSelection(user.email)
-                  }, [
-                    React.createElement('input', {
-                      type: 'checkbox',
-                      checked: isSelected,
-                      onChange: () => {},
-                      key: 'check'
-                    }),
-                    React.createElement('span', { key: 'name' }, `${user.name} (${user.email})`)
-                  ]);
-                })
-              )
             ]),
-            
-            // Selected users tags
-            (editForm.assigned_to && editForm.assigned_to.length > 0) && 
+
+            // Row 3: Priority + Tags
+            React.createElement('div', { className: 'tg-form-row', key: 'row3' }, [
+              React.createElement('div', { className: 'tg-form-group', key: 'priority' }, [
+                React.createElement('label', { className: 'tg-form-label', key: 'l' }, '🎯 Priority'),
+                React.createElement('select', {
+                  className: 'tg-form-select',
+                  value: editForm.priority,
+                  onChange: (e) => setEditForm({ ...editForm, priority: e.target.value }),
+                  key: 'i'
+                }, [
+                  React.createElement('option', { value: 'low', key: 'low' }, 'LOW'),
+                  React.createElement('option', { value: 'medium', key: 'med' }, 'MEDIUM'),
+                  React.createElement('option', { value: 'high', key: 'high' }, 'HIGH')
+                ])
+              ]),
+              React.createElement('div', { className: 'tg-form-group', key: 'tags' }, [
+                React.createElement('label', { className: 'tg-form-label', key: 'l' }, '🏷️ Tags (cách nhau bởi dấu phẩy)'),
+                React.createElement('input', {
+                  className: 'tg-form-input',
+                  type: 'text',
+                  value: editForm.tags,
+                  onChange: (e) => setEditForm({ ...editForm, tags: e.target.value }),
+                  placeholder: 'work, urgent, meeting',
+                  key: 'i'
+                })
+              ])
+            ]),
+
+            // Row 4: Assign Users (full width)
+            React.createElement('div', { className: 'tg-form-group', key: 'assign' }, [
+              React.createElement('label', { className: 'tg-form-label', key: 'l' }, '👥 Giao cho (Multi-select)'),
+              React.createElement('div', {
+                style: { fontSize: '11px', color: '#6b7280', marginBottom: '6px' },
+                key: 'help'
+              }, 'Tìm kiếm và chọn nhiều người cùng lúc'),
+
+              // Search box
+              React.createElement('div', { className: 'tg-user-select-container', key: 'container' }, [
+                React.createElement('input', {
+                  className: 'tg-user-search',
+                  type: 'text',
+                  placeholder: '🔍 Tìm kiếm theo tên hoặc email...',
+                  value: userSearch,
+                  onChange: (e) => setUserSearch(e.target.value),
+                  key: 'search'
+                }),
+
+                // User list with checkboxes
+                React.createElement('div', { className: 'tg-user-list', key: 'list' },
+                  filteredUsers.map(user => {
+                    const isSelected = (editForm.assigned_to || []).includes(user.email);
+                    return React.createElement('div', {
+                      className: 'tg-user-item',
+                      key: user.email,
+                      onClick: () => toggleUserSelection(user.email)
+                    }, [
+                      React.createElement('input', {
+                        type: 'checkbox',
+                        checked: isSelected,
+                        onChange: () => { },
+                        key: 'check'
+                      }),
+                      React.createElement('span', { key: 'name' }, `${user.name} (${user.email})`)
+                    ]);
+                  })
+                )
+              ]),
+
+              // Selected users tags
+              (editForm.assigned_to && editForm.assigned_to.length > 0) &&
               React.createElement('div', { className: 'tg-selected-users', key: 'selected' },
                 editForm.assigned_to.map(email => {
                   const user = allUsers.find(u => u.email === email);
                   const ackStatus = (editForm.acknowledgments || []).find(a => a.user_email === email);
                   const isAcknowledged = ackStatus && ackStatus.acknowledged;
-                  
-                  return React.createElement('span', { 
-                    className: 'tg-user-tag', 
+
+                  return React.createElement('span', {
+                    className: 'tg-user-tag',
                     key: email,
-                    style: isAcknowledged ? {backgroundColor: '#10b981'} : {}
+                    style: isAcknowledged ? { backgroundColor: '#10b981' } : {}
                   }, [
                     React.createElement('span', { key: 'name' }, user ? user.name : email),
-                    isAcknowledged && React.createElement('span', { key: 'check', style: {marginLeft: '4px'} }, '✅'),
+                    isAcknowledged && React.createElement('span', { key: 'check', style: { marginLeft: '4px' } }, '✅'),
                     React.createElement('span', {
                       className: 'tg-user-tag-remove',
                       onClick: (e) => {
@@ -1502,126 +1535,127 @@ export default function TaskGrid() {
                   ]);
                 })
               )
-          ]),
-          
-          // Row 5: Recurrence Type + Frequency
-          React.createElement('div', { className: 'tg-form-row', key: 'row5' }, [
-            React.createElement('div', { className: 'tg-form-group', key: 'recur-type' }, [
-              React.createElement('label', { className: 'tg-form-label', key: 'l' }, '🔔 Loại lặp lại'),
-              React.createElement('select', {
-                className: 'tg-form-select',
-                value: editForm.recurrence_type || 'repeat',
-                onChange: (e) => setEditForm({...editForm, recurrence_type: e.target.value}),
-                key: 'i'
-              }, [
-                React.createElement('option', { value: 'repeat', key: '1' }, '🔁 Lặp lại (Tạo task mới)'),
-                React.createElement('option', { value: 'remind', key: '2' }, '🔔 Nhắc lại (Chỉ thông báo)')
+            ]),
+
+            // Row 5: Recurrence Type + Frequency
+            React.createElement('div', { className: 'tg-form-row', key: 'row5' }, [
+              // Only show Type if freq is NOT once
+              editForm.recurrence_freq !== 'once' && React.createElement('div', { className: 'tg-form-group', key: 'recur-type' }, [
+                React.createElement('label', { className: 'tg-form-label', key: 'l' }, '🔔 Loại lặp lại'),
+                React.createElement('select', {
+                  className: 'tg-form-select',
+                  value: editForm.recurrence_type || 'repeat',
+                  onChange: (e) => setEditForm({ ...editForm, recurrence_type: e.target.value }),
+                  key: 'i'
+                }, [
+                  React.createElement('option', { value: 'repeat', key: '1' }, '🔁 Lặp lại (Tạo task mới)'),
+                  React.createElement('option', { value: 'remind', key: '2' }, '🔔 Nhắc lại (Chỉ thông báo)')
+                ])
+              ]),
+              React.createElement('div', { className: 'tg-form-group', key: 'recur' }, [
+                React.createElement('label', { className: 'tg-form-label', key: 'l' }, '🔁 Tần suất lặp lại'),
+                React.createElement('select', {
+                  className: 'tg-form-select',
+                  value: editForm.recurrence_freq,
+                  onChange: (e) => setEditForm({ ...editForm, recurrence_freq: e.target.value }),
+                  key: 'i'
+                }, [
+                  React.createElement('option', { value: 'once', key: '1' }, '⚪ Một lần'),
+                  React.createElement('option', { value: 'minutely', key: '2' }, '⏱️ Theo phút'),
+                  React.createElement('option', { value: 'hourly', key: '3' }, '🕐 Theo giờ'),
+                  React.createElement('option', { value: 'daily', key: '4' }, '📅 Hàng ngày'),
+                  React.createElement('option', { value: 'weekly', key: '5' }, '📆 Hàng tuần'),
+                  React.createElement('option', { value: 'monthly', key: '6' }, '📊 Hàng tháng'),
+                  React.createElement('option', { value: 'yearly', key: '7' }, '🗓️ Hàng năm')
+                ])
               ])
             ]),
-            React.createElement('div', { className: 'tg-form-group', key: 'recur' }, [
-              React.createElement('label', { className: 'tg-form-label', key: 'l' }, '🔁 Tần suất lặp lại'),
-              React.createElement('select', {
-                className: 'tg-form-select',
-                value: editForm.recurrence_freq,
-                onChange: (e) => setEditForm({...editForm, recurrence_freq: e.target.value}),
+
+            // Interval (if not once)
+            editForm.recurrence_freq !== 'once' && React.createElement('div', { className: 'tg-form-group', key: 'interval' }, [
+              React.createElement('label', { className: 'tg-form-label', key: 'l' },
+                `🔢 Lặp lại sau mỗi (${editForm.recurrence_freq === 'minutely' ? 'phút' : editForm.recurrence_freq === 'hourly' ? 'giờ' : editForm.recurrence_freq === 'daily' ? 'ngày' : editForm.recurrence_freq === 'weekly' ? 'tuần' : editForm.recurrence_freq === 'monthly' ? 'tháng' : 'năm'})`
+              ),
+              React.createElement('input', {
+                className: 'tg-form-input',
+                type: 'number',
+                min: '1',
+                value: editForm.recurrence_interval,
+                onChange: (e) => setEditForm({ ...editForm, recurrence_interval: e.target.value }),
+                placeholder: '1',
                 key: 'i'
-              }, [
-                React.createElement('option', { value: 'once', key: '1' }, '⚪ Một lần'),
-                React.createElement('option', { value: 'minutely', key: '2' }, '⏱️ Theo phút'),
-                React.createElement('option', { value: 'hourly', key: '3' }, '🕐 Theo giờ'),
-                React.createElement('option', { value: 'daily', key: '4' }, '📅 Hàng ngày'),
-                React.createElement('option', { value: 'weekly', key: '5' }, '📆 Hàng tuần'),
-                React.createElement('option', { value: 'monthly', key: '6' }, '📊 Hàng tháng'),
-                React.createElement('option', { value: 'yearly', key: '7' }, '🗓️ Hàng năm')
-              ])
-            ])
-          ]),
-          
-          // Interval (if not once)
-          editForm.recurrence_freq !== 'once' && React.createElement('div', { className: 'tg-form-group', key: 'interval' }, [
-            React.createElement('label', { className: 'tg-form-label', key: 'l' }, 
-              `🔢 Lặp lại sau mỗi (${editForm.recurrence_freq === 'minutely' ? 'phút' : editForm.recurrence_freq === 'hourly' ? 'giờ' : editForm.recurrence_freq === 'daily' ? 'ngày' : editForm.recurrence_freq === 'weekly' ? 'tuần' : editForm.recurrence_freq === 'monthly' ? 'tháng' : 'năm'})`
-            ),
-            React.createElement('input', {
-              className: 'tg-form-input',
-              type: 'number',
-              min: '1',
-              value: editForm.recurrence_interval,
-              onChange: (e) => setEditForm({...editForm, recurrence_interval: e.target.value}),
-              placeholder: '1',
-              key: 'i'
-            })
-          ]),
-          
-          // Weekly: Choose days
-          editForm.recurrence_freq === 'weekly' && React.createElement('div', { className: 'tg-form-group', key: 'byday' }, [
-            React.createElement('label', { className: 'tg-form-label', key: 'l' }, '📆 Chọn các ngày trong tuần'),
-            React.createElement('div', { style: { display: 'flex', gap: '8px', flexWrap: 'wrap' }, key: 'd' }, 
-              ['MO', 'TU', 'WE', 'TH', 'FR', 'SA', 'SU'].map((day, idx) => {
-                const labels = ['T2', 'T3', 'T4', 'T5', 'T6', 'T7', 'CN'];
-                const isSelected = (editForm.recurrence_byday || []).includes(day);
-                return React.createElement('button', {
-                  type: 'button',
-                  key: day,
-                  style: {
-                    padding: '8px 12px',
-                    border: isSelected ? '2px solid #3b82f6' : '1px solid #d1d5db',
-                    background: isSelected ? '#dbeafe' : 'white',
-                    borderRadius: '6px',
-                    cursor: 'pointer',
-                    fontWeight: isSelected ? '600' : '400'
-                  },
-                  onClick: () => {
-                    const days = editForm.recurrence_byday || [];
-                    const newDays = days.includes(day) 
-                      ? days.filter(d => d !== day)
-                      : [...days, day];
-                    setEditForm({...editForm, recurrence_byday: newDays});
-                  }
-                }, labels[idx]);
               })
-            )
-          ]),
-          
-          // Count or Until
-          editForm.recurrence_freq !== 'once' && React.createElement('div', { className: 'tg-form-group', key: 'limit' }, [
-            React.createElement('label', { className: 'tg-form-label', key: 'l' }, '⏹️ Giới hạn lặp lại (tùy chọn)'),
-            React.createElement('div', { 
-              style: { fontSize: '11px', color: '#6b7280', marginBottom: '6px' }, 
-              key: 'help' 
-            }, 'Chọn 1 trong 2: Số lần thực hiện HOẶC Đến ngày kết thúc (để trống = lặp mãi mãi)'),
-            React.createElement('div', { style: { display: 'grid', gridTemplateColumns: '1fr 1fr', gap: '10px' }, key: 'd' }, [
-              React.createElement('div', { key: 'count-wrap' }, [
-                React.createElement('label', { 
-                  style: { fontSize: '12px', fontWeight: '600', color: '#374151', marginBottom: '4px', display: 'block' },
-                  key: 'cl' 
-                }, '🔢 Số lần thực hiện'),
-                React.createElement('input', {
-                  className: 'tg-form-input',
-                  type: 'number',
-                  min: '1',
-                  placeholder: 'VD: 10 (lặp 10 lần)',
-                  value: editForm.recurrence_count,
-                  onChange: (e) => setEditForm({...editForm, recurrence_count: e.target.value, recurrence_until: ''}),
-                  key: 'count'
+            ]),
+
+            // Weekly: Choose days
+            editForm.recurrence_freq === 'weekly' && React.createElement('div', { className: 'tg-form-group', key: 'byday' }, [
+              React.createElement('label', { className: 'tg-form-label', key: 'l' }, '📆 Chọn các ngày trong tuần'),
+              React.createElement('div', { style: { display: 'flex', gap: '8px', flexWrap: 'wrap' }, key: 'd' },
+                ['MO', 'TU', 'WE', 'TH', 'FR', 'SA', 'SU'].map((day, idx) => {
+                  const labels = ['T2', 'T3', 'T4', 'T5', 'T6', 'T7', 'CN'];
+                  const isSelected = (editForm.recurrence_byday || []).includes(day);
+                  return React.createElement('button', {
+                    type: 'button',
+                    key: day,
+                    style: {
+                      padding: '8px 12px',
+                      border: isSelected ? '2px solid #3b82f6' : '1px solid #d1d5db',
+                      background: isSelected ? '#dbeafe' : 'white',
+                      borderRadius: '6px',
+                      cursor: 'pointer',
+                      fontWeight: isSelected ? '600' : '400'
+                    },
+                    onClick: () => {
+                      const days = editForm.recurrence_byday || [];
+                      const newDays = days.includes(day)
+                        ? days.filter(d => d !== day)
+                        : [...days, day];
+                      setEditForm({ ...editForm, recurrence_byday: newDays });
+                    }
+                  }, labels[idx]);
                 })
-              ]),
-              React.createElement('div', { key: 'until-wrap' }, [
-                React.createElement('label', { 
-                  style: { fontSize: '12px', fontWeight: '600', color: '#374151', marginBottom: '4px', display: 'block' },
-                  key: 'ul' 
-                }, '📅 Đến ngày'),
-                React.createElement('input', {
-                  className: 'tg-form-input',
-                  type: 'date',
-                  value: editForm.recurrence_until,
-                  onChange: (e) => setEditForm({...editForm, recurrence_until: e.target.value, recurrence_count: ''}),
-                  key: 'until'
-                })
+              )
+            ]),
+
+            // Count or Until
+            editForm.recurrence_freq !== 'once' && React.createElement('div', { className: 'tg-form-group', key: 'limit' }, [
+              React.createElement('label', { className: 'tg-form-label', key: 'l' }, '⏹️ Giới hạn lặp lại (tùy chọn)'),
+              React.createElement('div', {
+                style: { fontSize: '11px', color: '#6b7280', marginBottom: '6px' },
+                key: 'help'
+              }, 'Chọn 1 trong 2: Số lần thực hiện HOẶC Đến ngày kết thúc (để trống = lặp mãi mãi)'),
+              React.createElement('div', { style: { display: 'grid', gridTemplateColumns: '1fr 1fr', gap: '10px' }, key: 'd' }, [
+                React.createElement('div', { key: 'count-wrap' }, [
+                  React.createElement('label', {
+                    style: { fontSize: '12px', fontWeight: '600', color: '#374151', marginBottom: '4px', display: 'block' },
+                    key: 'cl'
+                  }, '🔢 Số lần thực hiện'),
+                  React.createElement('input', {
+                    className: 'tg-form-input',
+                    type: 'number',
+                    min: '1',
+                    placeholder: 'VD: 10 (lặp 10 lần)',
+                    value: editForm.recurrence_count,
+                    onChange: (e) => setEditForm({ ...editForm, recurrence_count: e.target.value, recurrence_until: '' }),
+                    key: 'count'
+                  })
+                ]),
+                React.createElement('div', { key: 'until-wrap' }, [
+                  React.createElement('label', {
+                    style: { fontSize: '12px', fontWeight: '600', color: '#374151', marginBottom: '4px', display: 'block' },
+                    key: 'ul'
+                  }, '📅 Đến ngày'),
+                  React.createElement('input', {
+                    className: 'tg-form-input',
+                    type: 'date',
+                    value: editForm.recurrence_until,
+                    onChange: (e) => setEditForm({ ...editForm, recurrence_until: e.target.value, recurrence_count: '' }),
+                    key: 'until'
+                  })
+                ])
               ])
-            ])
-          ]),
-          
+            ]),
+
           ])
         ),
         React.createElement('div', { className: 'tg-modal-footer', key: 'footer' },
@@ -1633,9 +1667,9 @@ export default function TaskGrid() {
               key: 'cancel'
             }, '❌ Hủy'),
             React.createElement('button', {
-              type: 'submit',
-              form: 'edit-task-form',
+              type: 'button',
               className: 'tg-btn-save',
+              onClick: handleEditSubmit,
               key: 'save'
             }, '💾 Lưu')
           ])

@@ -2,6 +2,13 @@
 # (PHIÊN BẢN HOÀN CHỈNH - Đà GỘP VÀ SỬA LỖI)
 
 import os
+import sys
+
+# Đảm bảo thư mục project nằm trong sys.path
+_project_dir = os.path.dirname(os.path.abspath(__file__))
+if _project_dir not in sys.path:
+    sys.path.insert(0, _project_dir)
+
 import re
 import json
 import uuid
@@ -22,7 +29,6 @@ from langchain_text_splitters import RecursiveCharacterTextSplitter
 from langchain_postgres.vectorstores import PGVector
 # from langchain_huggingface import HuggingFaceEmbeddings  # ⚠️ DISABLED: PyTorch conflict
 from langchain_core.prompts import PromptTemplate
-from langchain.agents import AgentExecutor
 from postgres_utils import get_postgres_connection_string, init_connection_pool, test_connection
 from langchain_core.output_parsers import StrOutputParser
 from langchain_openai import ChatOpenAI
@@ -42,6 +48,7 @@ from dotenv import load_dotenv
 from apscheduler.triggers.interval import IntervalTrigger
 from langchain.tools import tool
 import requests
+from langchain.agents import AgentExecutor
 from langchain.agents import create_openai_tools_agent
 from dateutil import parser as dtparser  # pip install python-dateutil
 from apscheduler.schedulers.asyncio import AsyncIOScheduler  # pip install apscheduler
@@ -52,6 +59,12 @@ from docx import Document
 import note_manager  # Module quản lý ghi chú (không dùng cl)
 import file_manager  # Module quản lý file (không dùng cl)
 import reminder_manager as rm  # Module quản lý reminders
+import user_auth_postgres as uap  # Module quản lý users PostgreSQL
+# --- Task modules (refactored from app.py) ---
+from task_module import task_manager as tm  # Module quản lý tasks
+from task_module import task_notification_manager as tnm  # Task notifications
+from task_module import task_ui_manager as tui  # Task UI functions
+from task_module import task_tools  # Task agent tools
 import firebase_admin
 from firebase_admin import credentials, messaging
 from asyncio import Queue
@@ -120,6 +133,12 @@ def _init_global_queue():
 load_dotenv()
 
 OPENAI_API_KEY = os.getenv("OPENAI_API_KEY", "")
+
+# API Server URL for frontend calls (TaskGrid, etc.)
+# In production with nginx, use relative path "/api"
+# In development without nginx, use full URL
+API_SERVER_PORT = os.getenv("API_SERVER_PORT", "9001")
+API_BASE_URL = os.getenv("API_BASE_URL", f"http://localhost:{API_SERVER_PORT}")
 # Push-noti config (có thể đưa vào .env)
 PUSH_API_URL = "https://ocrm.oshima.vn/api/method/createpushnoti"
 PUSH_API_TOKEN = os.getenv("OCRMPUSH_TOKEN", "1773d804508a47b:d3ca2affa83ccab")
@@ -342,218 +361,33 @@ async def deliver_pending_messages(user_email: str) -> int:
     return delivered_count
 
 
-def _fetch_pending_task_notifications_sync(user_email: str) -> List[Dict[str, Any]]:
-    if not user_email:
-        return []
+# =========================================================
+# TASK NOTIFICATION FUNCTIONS (Wrapper cho task_notification_manager)
+# =========================================================
 
-    conn = sqlite3.connect(USERS_DB_FILE)
-    conn.row_factory = sqlite3.Row
-    try:
-        cursor = conn.cursor()
-        cursor.execute(
-            """
-            SELECT id, user_email, task_id, task_title, task_description, notification_type, created_at
-            FROM notification_queue
-            WHERE sent = 0 AND LOWER(user_email) = ?
-            ORDER BY created_at ASC
-            LIMIT 200
-            """,
-            (user_email.lower(),)
-        )
-        rows = cursor.fetchall()
-        return [dict(row) for row in rows] if rows else []
-    except Exception as e:
-        print(f"❌ [Task Notification] Error fetching pending rows: {e}")
-        return []
-    finally:
-        conn.close()
+def _fetch_pending_task_notifications_sync(user_email: str) -> List[Dict[str, Any]]:
+    """Wrapper cho task_notification_manager.fetch_pending_task_notifications_sync"""
+    return tnm.fetch_pending_task_notifications_sync(user_email)
 
 
 def _mark_notifications_sent_sync(notification_ids: List[int]):
-    if not notification_ids:
-        return
-
-    conn = sqlite3.connect(USERS_DB_FILE)
-    try:
-        cursor = conn.cursor()
-        placeholders = ",".join(["?"] * len(notification_ids))
-        cursor.execute(
-            f"UPDATE notification_queue SET sent = 1 WHERE id IN ({placeholders})",
-            notification_ids
-        )
-        conn.commit()
-    except Exception as e:
-        print(f"❌ [Task Notification] Error marking sent: {e}")
-    finally:
-        conn.close()
+    """Wrapper cho task_notification_manager.mark_notifications_sent_sync"""
+    return tnm.mark_notifications_sent_sync(notification_ids)
 
 
 def _mark_notifications_sent_by_task_sync(user_email: str, task_id: int):
-    if not user_email or task_id is None:
-        return
+    """Wrapper cho task_notification_manager.mark_notifications_sent_by_task_sync"""
+    return tnm.mark_notifications_sent_by_task_sync(user_email, task_id)
 
-    conn = sqlite3.connect(USERS_DB_FILE)
-    try:
-        cursor = conn.cursor()
-        cursor.execute(
-            "UPDATE notification_queue SET sent = 1 WHERE LOWER(user_email) = ? AND task_id = ?",
-            (user_email.lower(), task_id)
-        )
-        conn.commit()
-    except Exception as e:
-        print(f"❌ [Task Notification] Error marking sent by task: {e}")
-    finally:
-        conn.close()
 
 async def _dispatch_task_notification(notif: Dict[str, Any], queues_for_user: List[asyncio.Queue]) -> str:
-    """Gửi 1 bản ghi notification cho tất cả queue của user.
-
-    Returns:
-        "sent" nếu đã gửi thành công,
-        "acked" nếu task đã được xác nhận và không cần gửi,
-        "queued" nếu user offline (không có queue),
-        "failed" nếu gửi thất bại.
-    """
-
-    if not notif:
-        return "failed"
-
-    user_email = (notif.get("user_email") or "").lower()
-    task_id = notif.get("task_id")
-
-    if not user_email or task_id is None:
-        return "failed"
-
-    ack_key = f"{user_email}:{task_id}"
-    if TASK_ACK_STATUS.get(ack_key):
-        print(f"⏭️ [Task Notification] Task #{task_id} already acked by {user_email}")
-        return "acked"
-
-    if not queues_for_user:
-        return "queued"
-
-    notification_type = notif.get("notification_type")
-    task_title = notif.get("task_title")
-    task_description = notif.get("task_description")
-    created_at = notif.get("created_at")
-
-    actions = None
-    if notification_type == "REMIND":
-        icon = "⏰🔔"
-        title_text = "ĐÃ ĐẾN GIỜ"
-        content = f"{icon} **{title_text}: {task_title}**\n\n"
-        if task_description:
-            content += f"_{task_description}_\n\n"
-        content += f"⏰ _Thời gian: {created_at}_"
-    elif notification_type == "REPEAT":
-        icon = "⏰🔁"
-        title_text = "ĐÃ ĐẾN GIỜ (Lặp lại)"
-        content = f"{icon} **{title_text}: {task_title}**\n\n"
-        if task_description:
-            content += f"_{task_description}_\n\n"
-        content += f"⏰ _Thời gian: {created_at}_"
-    elif notification_type == "ASSIGNED":
-        icon = "📋👤"
-        content = f"{icon} **Bạn được giao công việc mới**\n\n"
-        content += f"📋 **{task_title}**\n"
-        if task_description:
-            content += f"_{task_description}_\n\n"
-        content += "✅ _Vui lòng xác nhận nhận task_"
-        actions = [
-            {
-                "name": "ack_task",
-                "label": "✅ Xác nhận nhận task",
-                "payload": {"action": "acknowledge_task", "task_id": task_id}
-            }
-        ]
-    else:
-        icon = "📬"
-        content = f"{icon} **{task_title}**\n\n"
-        if task_description:
-            content += f"_{task_description}_"
-
-    msg_data = {
-        "target_user_id": user_email,
-        "author": "Hệ thống",
-        "content": content,
-        "actions": actions
-    }
-
-    sent_any = False
-    for queue in list(queues_for_user):
-        try:
-            await queue.put(msg_data)
-            sent_any = True
-        except Exception as e:
-            print(f"❌ [Task Notification] Error sending to queue: {e}")
-
-    if sent_any:
-        print(f"✅ [Task Notification] Sent notification for task #{task_id} to {user_email}")
-        return "sent"
-
-    return "failed"
+    """Wrapper cho task_notification_manager.dispatch_task_notification"""
+    return await tnm.dispatch_task_notification(notif, queues_for_user)
 
 
 async def deliver_pending_task_notifications(user_email: str) -> int:
-    """Gửi lại thông báo task khi user đăng nhập, tránh spam nhiều bản ghi."""
-    user_key = (user_email or "").lower()
-    if not user_key:
-        return 0
-
-    pending = await asyncio.to_thread(_fetch_pending_task_notifications_sync, user_key)
-    if not pending:
-        return 0
-
-    queues = ACTIVE_SESSION_QUEUES.get(user_key, [])
-    if not queues:
-        return 0
-
-    # Gom theo task và chỉ giữ thông báo mới nhất để tránh gửi trùng lặp
-    grouped: Dict[Any, List[Dict[str, Any]]] = {}
-    for notif in pending:
-        task_id = notif.get("task_id")
-        if task_id is None:
-            key = ("__generic__", notif.get("id"))
-        else:
-            key = task_id
-        grouped.setdefault(key, []).append(notif)
-
-    selected: List[Dict[str, Any]] = []
-    suppress_ids: List[int] = []
-
-    for key, items in grouped.items():
-        items.sort(key=lambda n: n.get("created_at") or "", reverse=True)
-        selected.append(items[0])
-        for extra in items[1:]:
-            extra_id = extra.get("id")
-            if extra_id is not None:
-                suppress_ids.append(extra_id)
-
-    # Sắp xếp lại theo thời gian để user xem dễ hơn
-    selected.sort(key=lambda n: n.get("created_at") or "")
-
-    sent_ids: List[int] = []
-    delivered = 0
-
-    for notif in selected:
-        status = await _dispatch_task_notification(notif, queues)
-        if status in ("sent", "acked"):
-            notif_id = notif.get("id")
-            if notif_id is not None:
-                sent_ids.append(notif_id)
-            delivered += 1
-
-    ids_to_mark = sent_ids + suppress_ids
-    if ids_to_mark:
-        await asyncio.to_thread(_mark_notifications_sent_sync, ids_to_mark)
-
-    if delivered:
-        print(f"📬 [Task Notification] Delivered {delivered} queued notifications to {user_key} (deduped)")
-
-    if suppress_ids:
-        print(f"🧹 [Task Notification] Suppressed {len(suppress_ids)} duplicate pending rows for {user_key}")
-
-    return delivered
+    """Wrapper cho task_notification_manager.deliver_pending_task_notifications"""
+    return await tnm.deliver_pending_task_notifications(user_email)
 
 
 # NEW: timeout giây
@@ -583,11 +417,10 @@ jobstores = {
 }
 print("✅ [APScheduler] Sử dụng PostgreSQL jobstore")
 
-# Theo dõi các "escalating reminders" đang chạy theo từng session
-ACTIVE_ESCALATIONS = {}  # { internal_session_id: { "repeat_job_id": str, "acked": bool } }
-
-# Theo dõi task notifications đã được acknowledge (để ngừng nhắc lại)
-TASK_ACK_STATUS = {}  # { "user_email:task_id": True/False }
+# --- Inject globals vào task modules ---
+# TASK_ACK_STATUS now managed internally by task_notification_manager
+# ACTIVE_ESCALATIONS now managed internally by reminder_manager
+tnm.set_global_refs(ACTIVE_SESSION_QUEUES)
 
 # =========================================================
 #  V108: DATA LAYER - CHAT HISTORY (MIGRATED TO PostgreSQL)
@@ -658,28 +491,25 @@ async def search_users_by_name(name_query: str) -> List[Dict]:
     query_norm = unidecode.unidecode(search_term).lower()
     collected: List[Dict[str, Any]] = []
 
-    # --- 1) Thử Postgres bảng app_users ---
+    # --- 1) Lấy từ Postgres bảng app_users ---
     try:
-        from user_auth_postgres import execute_query as pg_execute_query
-
         sql = """
             SELECT email, name, is_admin, is_active
             FROM app_users
-            WHERE is_active = 1
+            WHERE is_active = TRUE
             ORDER BY name
             LIMIT 200
         """
 
-        rows = await asyncio.to_thread(pg_execute_query, sql, fetch=True)
+        rows = await asyncio.to_thread(uap.execute_query, sql, fetch=True)
         if rows:
             collected.extend(dict(row) for row in rows)
     except Exception as e:
         print(f"⚠️ [Search Users] Postgres lookup lỗi: {e}")
 
-    # --- 2) Fallback: SQLite users.sqlite ---
-    if not collected or len(collected) < 5:
+    # --- 2) Fallback: SQLite users.sqlite (chỉ khi Postgres không có data) ---
+    if not collected:
         try:
-            import task_manager as tm
             sqlite_users = await asyncio.to_thread(tm.get_all_users)
             if sqlite_users:
                 # get_all_users chỉ trả về email/name, thêm cờ mặc định
@@ -688,8 +518,8 @@ async def search_users_by_name(name_query: str) -> List[Dict]:
                         enriched = {
                             "email": user.get("email"),
                             "name": user.get("name"),
-                            "is_admin": user.get("is_admin", 0),
-                            "is_active": 1
+                            "is_admin": user.get("is_admin", False),
+                            "is_active": True
                         }
                         collected.append(enriched)
         except Exception as e:
@@ -769,23 +599,25 @@ async def search_users_by_name(name_query: str) -> List[Dict]:
     return result
 
 
-async def ask_user_selection(users: List[Dict], context: str = "task") -> Optional[str]:
+async def ask_user_selection(users: List[Dict], context: str = "task", pending_task: Dict = None) -> Optional[str]:
     """
-    Hiển thị TaskManagerGrid - unified component với user selection + task grid + filters.
-    Returns: comma-separated emails (e.g., "user1@domain.com,user2@domain.com")
-             or None if cancelled
+    Hiển thị UI chọn người dùng.
+    - context="task": Chọn người để TẠO task mới (chỉ hiển thị danh sách người)
+    - context="filter": Chọn người để XEM tasks của họ (hiển thị cả TaskGrid)
+    - pending_task: Dict chứa thông tin task đang chờ tạo (title, due_date, description, priority, tags)
+    Returns: comma-separated emails or None if cancelled
     """
     if not users:
         return None
     
+    # Đảm bảo thư mục .files tồn tại cho CustomElement
+    files_dir = os.path.join(os.path.dirname(os.path.abspath(__file__)), ".files")
+    os.makedirs(files_dir, exist_ok=True)
+    
     # Get current user email
     user_email = cl.user_session.get("user_email", "")
     
-    # Fetch all tasks created by current user
-    import task_manager as tm
-    all_tasks = tm.get_tasks(user_email)
-    
-    # Convert datetime objects to strings for JSON serialization (both users and tasks)
+    # Convert datetime objects to strings for JSON serialization
     def convert_datetime_to_str(obj):
         """Recursively convert datetime objects to strings in dict"""
         if isinstance(obj, dict):
@@ -798,65 +630,88 @@ async def ask_user_selection(users: List[Dict], context: str = "task") -> Option
             return obj
     
     users_clean = convert_datetime_to_str(users)
-    tasks_clean = convert_datetime_to_str(all_tasks)
     
-    # Get pending task info if context is "task" (for task creation flow)
-    pending_task = None
+    # CASE 1: Chọn người để TẠO task mới (context="task")
     if context == "task":
-        pending_task_data = cl.user_session.get("pending_task_creation")
-        if pending_task_data:
-            pending_task = convert_datetime_to_str(pending_task_data)
-    
-    # Build TaskFilterPanel props
-    filter_panel_props = {
-        "users": users_clean,
-        "userEmail": user_email,
-        "targetId": "taskgrid-main",  # ID to communicate with TaskGrid
-        "preselectedUsers": [] if context == "task" else users_clean,  # Don't preselect when creating task
-        "context": context  # "task" for creating task, "filter" for viewing tasks
-    }
-    
-    # Add pendingTask if available (for direct API task creation)
-    if pending_task:
-        filter_panel_props["pendingTask"] = pending_task
-    
-    # Build elements based on context
-    elements = [
-        cl.CustomElement(
-            name="TaskFilterPanel",
-            props=filter_panel_props
-        )
-    ]
-    
-    # Only show TaskGrid when context is "filter" (viewing tasks)
-    # When creating task (context="task"), don't show grid to avoid confusion
-    if context == "filter":
-        elements.append(
-            cl.CustomElement(
-                name="TaskGrid",
-                props={
-                    "id": "taskgrid-main",
-                    "title": f"📋 Danh sách công việc ({len(all_tasks)})",
-                    "tasks": tasks_clean,
-                    "stats": {},
-                    "showFilters": True
-                }
+        # Tạo Actions cho từng user
+        actions = []
+        for user in users_clean:
+            user_name = user.get('name') or user.get('email', '').split('@')[0]
+            actions.append(
+                cl.Action(
+                    name="select_user",
+                    value=user.get('email'),
+                    payload={"email": user.get('email'), "context": "task"},
+                    label=f"✓ {user_name}"
+                )
+            )
+        
+        # Thêm action button để xác nhận nhiều người (sẽ được trigger bởi UI)
+        actions.append(
+            cl.Action(
+                name="select_users_confirmed",
+                value="confirm_multi",
+                payload={"emails": "", "names": "", "context": "task"},
+                label="✅ Xác nhận chọn nhiều người"
             )
         )
+        
+        # Chỉ hiển thị danh sách người, KHÔNG hiển thị tasks hiện có
+        await cl.Message(
+            content=f"👥 **Chọn người nhận công việc** - Tìm thấy {len(users)} người",
+            actions=actions,
+            elements=[
+                cl.CustomElement(
+                    name="TaskFilterPanel",
+                    props={
+                        "users": users_clean,
+                        "userEmail": user_email,
+                        "targetId": "taskgrid-main",
+                        "preselectedUsers": users_clean if len(users_clean) == 1 else [],
+                        "context": "task",  # Thêm context để hiển thị nút xác nhận
+                        "pendingTask": pending_task,  # Truyền thông tin task đang chờ tạo
+                        "apiBaseUrl": API_BASE_URL
+                    }
+                )
+            ]
+        ).send()
+        return None
     
-    # Different message based on context
-    if context == "task":
-        content_msg = f"👥 **Chọn người nhận công việc** - Tìm thấy {len(users)} người"
+    # CASE 2: Chọn người để XEM tasks (context="filter")
     else:
-        content_msg = f"📊 **Quản lý công việc** - Tìm thấy {len(users)} người dùng và {len(all_tasks)} công việc"
-    
-    await cl.Message(
-        content=content_msg,
-        elements=elements
-    ).send()
-    
-    return None
-
+        # Hiển thị cả TaskGrid với tasks hiện có
+        all_tasks = tm.get_tasks(user_email)
+        tasks_clean = convert_datetime_to_str(all_tasks)
+        
+        await cl.Message(
+            content=f"📊 **Quản lý công việc** - Tìm thấy {len(users)} người dùng và {len(all_tasks)} công việc",
+            elements=[
+                cl.CustomElement(
+                    name="TaskFilterPanel",
+                    props={
+                        "users": users_clean,
+                        "userEmail": user_email,
+                        "targetId": "taskgrid-main",
+                        "preselectedUsers": users_clean if len(users_clean) == 1 else [],
+                        "context": "filter",  # Context xem tasks
+                        "apiBaseUrl": API_BASE_URL
+                    }
+                ),
+                cl.CustomElement(
+                    name="TaskGrid",
+                    props={
+                        "id": "taskgrid-main",
+                        "title": f"📋 Danh sách công việc ({len(all_tasks)})",
+                        "tasks": tasks_clean,
+                        "stats": {},
+                        "showFilters": True,
+                        "apiBaseUrl": API_BASE_URL,
+                        "currentUserEmail": user_email
+                    }
+                )
+            ]
+        ).send()
+        return None
 
 def _vectorstore_query(vectorstore: Any, query_embeddings: list, n_results: int, where: dict = None, where_document: dict = None, include: list = None):
     """
@@ -1164,20 +1019,18 @@ async def on_start_after_login():
         return
 
     print(f"[Session] Đã đăng nhập. Bắt đầu setup cho: {user.identifier}")
-    # --- 🚀 BẮT ĐẦU SỬA LỖI (DÙNG CHAINLIT SESSION ID) 🚀 ---
-    # Dùng luôn Chainlit session ID thay vì tạo UUID riêng
-    # (Chainlit sẽ dùng ID này để tạo .files/SESSION_ID/)
-    internal_session_id = cl.context.session.id
+    # --- 🚀 BẮT ĐẦU SỬA LỖI (THÊM 5 DÒNG NÀY VÀO ĐÂY) 🚀 ---
+    # ID này dùng để phân biệt các tab/kết nối của CÙNG 1 user
+    # (Dùng cho Hàng đợi và Nhắc leo thang)
+    internal_session_id = str(uuid.uuid4())
     cl.user_session.set("chainlit_internal_id", internal_session_id)
-    print(f"✅ [Session] Sử dụng Chainlit Session ID: {internal_session_id}")
+    print(f"✅ [Session] Đã tạo Internal ID (Tab ID): {internal_session_id}")
     
-    # 🔧 FIX: Ensure .files session directory exists (Chainlit sẽ tự tạo khi cần)
-    try:
-        session_files_dir = os.path.join(".files", internal_session_id)
-        os.makedirs(session_files_dir, exist_ok=True)
-        print(f"✅ [Session] Created files directory: {session_files_dir}")
-    except Exception as e:
-        print(f"⚠️ [Session] Warning: Could not create files directory: {e}")
+    # Đảm bảo thư mục .files/{session_id} tồn tại cho CustomElement
+    files_base_dir = os.path.join(os.path.dirname(os.path.abspath(__file__)), ".files")
+    session_files_dir = os.path.join(files_base_dir, internal_session_id)
+    os.makedirs(session_files_dir, exist_ok=True)
+    
     # --- 🚀 KẾT THÚC SỬA LỖI 🚀 ---
     # --- 🚀 BẮT ĐẦU CẬP NHẬT 🚀 ---
     # 1b. Lấy quyền Admin VÀ TÊN từ CSDL
@@ -1292,7 +1145,7 @@ async def on_start_after_login():
     # 6. Check for pending programmatic message from API
     try:
         response = requests.post(
-            "http://127.0.0.1:8001/api/get-pending-message",
+            "http://127.0.0.1:9002/api/get-pending-message",
             json={"user_email": user.identifier},
             timeout=2
         )
@@ -1312,6 +1165,20 @@ async def on_start_after_login():
                 await on_message(fake_message)
     except Exception as e:
         print(f"[on_chat_start] Could not check pending messages: {e}")
+    
+    # =========================================================
+    # 7. KIỂM TRA PENDING TASKS KHI USER LOGIN
+    # =========================================================
+    await check_and_notify_pending_tasks(user_email)
+
+
+async def check_and_notify_pending_tasks(user_email: str):
+    """
+    Kiểm tra xem user có tasks nào đang chờ xác nhận không.
+    Sử dụng task_ui_manager module.
+    """
+    await tui.ui_show_pending_acceptance_tasks(user_email)
+
 
 @cl.on_chat_resume
 async def on_chat_resume(thread: dict):
@@ -1329,18 +1196,10 @@ async def on_chat_resume(thread: dict):
         await cl.Message(content="❌ Lỗi: Không tìm thấy thông tin user khi resume chat.").send()
         return
     
-    # 2. Dùng luôn Chainlit session ID
-    internal_session_id = cl.context.session.id
+    # 2. Tạo internal session ID mới cho tab này
+    internal_session_id = str(uuid.uuid4())
     cl.user_session.set("chainlit_internal_id", internal_session_id)
     print(f"✅ [Chat Resume] Internal ID: {internal_session_id}")
-    
-    # 2.5. Ensure .files session directory exists
-    try:
-        session_files_dir = os.path.join(".files", internal_session_id)
-        os.makedirs(session_files_dir, exist_ok=True)
-        print(f"✅ [Chat Resume] Created files directory: {session_files_dir}")
-    except Exception as e:
-        print(f"⚠️ [Chat Resume] Warning: Could not create files directory: {e}")
     
     # 3. Lấy chat profile từ thread metadata (nếu có)
     metadata = thread.get("metadata", {})
@@ -3674,7 +3533,7 @@ def list_active_reminders() -> list[dict]:
     """Wrapper for reminder_manager.list_active_reminders"""
     if not SCHEDULER:
         ensure_scheduler()
-    return rm.list_active_reminders(SCHEDULER, ACTIVE_ESCALATIONS, _job_kind, _fmt_dt)
+    return rm.list_active_reminders(SCHEDULER, rm.get_all_escalations(), _job_kind, _fmt_dt)
 
 def remove_reminder(job_id: str, session_id: Union[str, None] = None) -> Tuple[bool, str]:
     """Hủy 1 job theo id. Nếu có session_id: tắt luôn leo thang."""
@@ -3853,8 +3712,8 @@ def _cancel_escalation(user_id_str: str): # <-- SỬA: Nhận user_id_str
     (SỬA LẠI) Chỉ dọn dẹp bộ nhớ. 
     Lệnh 'remove_job' sẽ được _tick_job_sync xử lý.
     """
-    st = ACTIVE_ESCALATIONS.pop(user_id_str, None) # <-- SỬA: Dùng user_id_str
-    if st:
+    removed = rm.remove_escalation(user_id_str)  # Using reminder_manager API
+    if removed:
         print(f"[Escalation] Đã dọn dẹp in-memory cho {user_id_str}")
         
 def _tick_job_sync_impl(user_id_str, text, repeat_job_id): # <-- SỬA: Nhận user_id_str
@@ -3863,15 +3722,15 @@ def _tick_job_sync_impl(user_id_str, text, repeat_job_id): # <-- SỬA: Nhận u
     Được gọi qua scheduler_jobs._tick_job_sync() wrapper
     """
     try:
-        st = ACTIVE_ESCALATIONS.get(user_id_str) # <-- SỬA: Dùng user_id_str
-        if not st or st.get("acked"):
+        # Using reminder_manager API
+        if rm.is_escalation_acked(user_id_str):
             try:
                 if SCHEDULER:
                     SCHEDULER.remove_job(repeat_job_id)
                 print(f"[Escalation] Tick: Job {repeat_job_id} đã ack/mồ côi. ĐANG XÓA.")
             except Exception as e:
                 print(f"[Escalation] Info: Job {repeat_job_id} đã bị xóa (lỗi: {e}).")
-            ACTIVE_ESCALATIONS.pop(user_id_str, None) # <-- SỬA: Dùng user_id_str
+            rm.remove_escalation(user_id_str)
             return
             
         print(f"[Escalation] Tick: Gửi nhắc (sync) cho {user_id_str}")
@@ -3895,7 +3754,8 @@ def _first_fire_escalation_job_impl(user_id_str, text, every_sec):
 def _schedule_escalation_after_first_fire(user_id_str: str, noti_text: str, every_sec: int): # <-- SỬA
     """(SỬA LỖI) Lên lịch lặp lại (escalation) bằng hàm sync-safe."""
     repeat_job_id = f"repeat-{user_id_str}-{uuid.uuid4().hex[:6]}" # <-- SỬA
-    ACTIVE_ESCALATIONS[user_id_str] = {"repeat_job_id": repeat_job_id, "acked": False} # <-- SỬA
+    # Using reminder_manager API to register escalation
+    rm.register_escalation(user_id_str, repeat_job_id)
     trigger = IntervalTrigger(seconds=every_sec, timezone=VN_TZ)
     if SCHEDULER:
         SCHEDULER.add_job(
@@ -4631,100 +4491,10 @@ async def global_broadcaster_poller():
 
 async def task_notification_poller():
     """
-    (MỚI) HÀM TASK NOTIFICATION POLLER - Đọc notification_queue và gửi đến users.
+    HÀM TASK NOTIFICATION POLLER - Sử dụng task_notification_manager module.
     Chạy 1 lần duy nhất cho toàn hệ thống.
     """
-    global TASK_ACK_STATUS
-    print("✅ [Task Notification] Task Notification Poller đã khởi động.")
-    
-    # Path to user database containing notification_queue
-    user_db_path = os.path.join(BASE_DIR, "user_data", "users.sqlite")
-    
-    # Track notifications đã log "queued" để tránh spam log
-    _logged_queued = set()
-    
-    # Initialize notification_queue table if not exists
-    try:
-        conn = sqlite3.connect(user_db_path)
-        cursor = conn.cursor()
-        cursor.execute("""
-            CREATE TABLE IF NOT EXISTS notification_queue (
-                id INTEGER PRIMARY KEY AUTOINCREMENT,
-                user_email TEXT NOT NULL,
-                task_id INTEGER NOT NULL,
-                task_title TEXT NOT NULL,
-                task_description TEXT,
-                notification_type TEXT NOT NULL,
-                created_at DATETIME DEFAULT CURRENT_TIMESTAMP,
-                sent INTEGER DEFAULT 0
-            )
-        """)
-        conn.commit()
-        conn.close()
-        print("✅ [Task Notification] notification_queue table initialized.")
-    except Exception as e:
-        print(f"❌ [Task Notification] Error initializing table: {e}")
-    
-    while True:
-        try:
-            await asyncio.sleep(5)  # Poll every 5 seconds
-            
-            # Query pending notifications
-            conn = sqlite3.connect(user_db_path)
-            conn.row_factory = sqlite3.Row
-            cursor = conn.cursor()
-            
-            cursor.execute("""
-                SELECT id, user_email, task_id, task_title, task_description, notification_type, created_at
-                FROM notification_queue
-                WHERE sent = 0
-                ORDER BY created_at ASC
-                LIMIT 50
-            """)
-            
-            notifications = cursor.fetchall()
-            
-            if notifications:
-                # Chỉ log tổng số nếu có notification mới (chưa từng log)
-                new_count = sum(1 for n in notifications if n['id'] not in _logged_queued)
-                if new_count > 0:
-                    print(f"[Task Notification] Found {new_count} new pending notifications.")
-            
-            for notif in notifications:
-                notif_id = notif['id']
-                notif_dict = dict(notif)
-                user_email = (notif_dict.get('user_email') or '').lower()
-
-                queues_for_user = ACTIVE_SESSION_QUEUES.get(user_email, [])
-                status = await _dispatch_task_notification(notif_dict, queues_for_user)
-
-                if status == "sent":
-                    cursor.execute("UPDATE notification_queue SET sent = 1 WHERE id = ?", (notif_id,))
-                    conn.commit()
-                    print(f"✅ [Task Notification] Notification #{notif_id} marked as sent.")
-                    _logged_queued.discard(notif_id)  # Xóa khỏi set vì đã gửi xong
-                elif status == "acked":
-                    cursor.execute("UPDATE notification_queue SET sent = 1 WHERE id = ?", (notif_id,))
-                    conn.commit()
-                    print(f"⏭️ [Task Notification] Task #{notif_dict.get('task_id')} đã ACK bởi {user_email}, bỏ qua notification #{notif_id}")
-                    _logged_queued.discard(notif_id)
-                elif status == "queued":
-                    # Chỉ log lần đầu tiên
-                    if notif_id not in _logged_queued:
-                        print(f"⏳ [Task Notification] User {user_email} not online, notification #{notif_id} queued (will retry on login).")
-                        _logged_queued.add(notif_id)
-                else:
-                    print(f"⚠️ [Task Notification] Could not deliver notification #{notif_id} (status={status}).")
-            
-            conn.close()
-            
-        except asyncio.CancelledError:
-            print("[Task Notification] Đã dừng.")
-            break
-        except Exception as e:
-            print(f"[Task Notification/ERROR] Bị lỗi: {e}")
-            traceback.print_exc()
-            await asyncio.sleep(5)
+    await tnm.task_notification_poller()
 
 async def session_receiver_poller():
     """(MỚI) HÀM THUÊ BAO - Chạy 1 lần cho MỖI TAB."""
@@ -5670,18 +5440,6 @@ class DatLichSchema(BaseModel):
 
 class LuuThongTinSchema(BaseModel):
     noi_dung: str = Field(..., description="Nội dung thông tin (văn bản) cần lưu trữ. KHÔNG dùng cho URL hoặc website.")
-    fact_key: Optional[str] = Field(
-        None,
-        description="(Tùy chọn) Khóa phân loại dạng snake_case, ví dụ: 'server_thong_tin'. Nếu bỏ trống tool sẽ tự đoán."
-    )
-    fact_label: Optional[str] = Field(
-        None,
-        description="(Tùy chọn) Nhãn hiển thị đẹp cho nhóm thông tin, ví dụ: 'Server Thông Tin'."
-    )
-    core_query_term: Optional[str] = Field(
-        None,
-        description="(Tùy chọn) Cụm từ khóa chính để cache/tìm kiếm nhanh, ví dụ: 'pass server'."
-    )
     
 class DoiMatKhauSchema(BaseModel):
     email: str = Field(..., description="Email của user cần đổi mật khẩu")
@@ -6873,8 +6631,6 @@ async def setup_chat_session(user: cl.User):
             tags: Các tag phân loại, cách nhau bởi dấu phẩy (vd: "urgent, meeting")
             assigned_to_name: TÊN người được giao (VD: "Nguyễn Văn A") - hệ thống sẽ tự tìm email
         """
-        import task_manager as tm
-        
         user_email = cl.user_session.get("user_email")
         llm = cl.user_session.get("llm_logic")
         
@@ -6894,10 +6650,82 @@ async def setup_chat_session(user: cl.User):
                     cl.user_session.set("selected_assigned_to", None)  # Clear ngay
                     print(f"[Task Assign] Sử dụng email đã chọn: {assigned_emails}")
                 else:
-                    # Search users by name
-                    matched_users = await search_users_by_name(assigned_to_name)
+                    # Tách nhiều tên nếu có (dấu phẩy, "và", "and")
+                    import re as re_module
+                    name_parts = re_module.split(r'[,;]|\s+và\s+|\s+and\s+', assigned_to_name)
+                    name_parts = [n.strip() for n in name_parts if n.strip()]
                     
-                    if not matched_users:
+                    # Tìm kiếm từng tên và kiểm tra có ambiguous không
+                    unique_matches = []  # List các user CHỈ có 1 kết quả cho tên đó
+                    ambiguous_names = []  # Các tên có nhiều hơn 1 kết quả
+                    all_candidates = []  # Tất cả candidates để hiển thị nếu cần chọn
+                    seen_emails = set()
+                    has_ambiguous = False  # Flag cho biết có tên nào ambiguous không
+                    
+                    for name_part in name_parts:
+                        matched = await search_users_by_name(name_part)
+                        if matched:
+                            if len(matched) == 1:
+                                # CHỈ có đúng 1 user match → unique match
+                                user = matched[0]
+                                email = user.get('email', '')
+                                if email and email not in seen_emails:
+                                    unique_matches.append(user)
+                                    seen_emails.add(email)
+                            else:
+                                # Có nhiều hơn 1 user match → ambiguous, cần UI chọn
+                                has_ambiguous = True
+                                ambiguous_names.append(name_part)
+                            
+                            # Gộp tất cả candidates để hiển thị
+                            for user in matched:
+                                email = user.get('email', '')
+                                if email not in seen_emails:
+                                    all_candidates.append(user)
+                                    # Không add vào seen_emails để có thể hiển thị nhiều hơn
+                    
+                    # Logic quyết định:
+                    # - CHỈ tự động gán khi TẤT CẢ tên đều chỉ có 1 user match (không ambiguous)
+                    # - Nếu có bất kỳ tên nào ambiguous → hiển thị UI chọn
+                    
+                    print(f"[DEBUG Task Assign] has_ambiguous={has_ambiguous}, unique_matches={len(unique_matches)}, all_candidates={len(all_candidates)}, name_parts={len(name_parts)}")
+                    print(f"[DEBUG Task Assign] ambiguous_names={ambiguous_names}")
+                    
+                    if not has_ambiguous and len(unique_matches) == len(name_parts) and len(name_parts) > 0:
+                        # TẤT CẢ tên đều chỉ có 1 kết quả → tự động gán
+                        assigned_emails = ",".join([u['email'] for u in unique_matches])
+                        names_display = ", ".join([f"**{u.get('name', u['email'])}**" for u in unique_matches])
+                        await cl.Message(content=f"✅ Tự động gán cho: {names_display}").send()
+                    elif has_ambiguous or unique_matches or all_candidates:
+                        # Có kết quả nhưng cần xác nhận (ambiguous hoặc không đủ) → hiển thị UI chọn
+                        # Gộp unique_matches và all_candidates để hiển thị
+                        display_users = unique_matches.copy()
+                        for u in all_candidates:
+                            if u not in display_users:
+                                display_users.append(u)
+                        display_users = display_users[:10]  # Giới hạn 10 người
+                        
+                        # Message cho biết lý do cần chọn
+                        if has_ambiguous:
+                            ambiguous_msg = ", ".join(ambiguous_names)
+                            await cl.Message(content=f"🔍 Tìm thấy nhiều người có tên '{ambiguous_msg}'. Vui lòng chọn đúng người:").send()
+                        else:
+                            await cl.Message(content=f"🔍 Tìm thấy {len(display_users)} người phù hợp với '{assigned_to_name}'. Vui lòng chọn:").send()
+                        
+                        # Lưu pending task info
+                        pending_task_info = {
+                            "title": title,
+                            "due_date": due_date,
+                            "description": description,
+                            "priority": priority,
+                            "tags": tags,
+                            "assigned_to_name": assigned_to_name
+                        }
+                        cl.user_session.set("pending_task_creation", pending_task_info)
+                        await ask_user_selection(display_users, context="task", pending_task=pending_task_info)
+                        return "⏳ Đang chờ bạn chọn người nhận..."
+                    else:
+                        # Không tìm thấy ai
                         await cl.Message(content=f"⚠️ Không tìm thấy user nào tên '{assigned_to_name}'. Vui lòng chọn thủ công.").send()
 
                         try:
@@ -6907,73 +6735,19 @@ async def setup_chat_session(user: cl.User):
                             print(f"❌ [Task Assign] Lỗi lấy danh sách user fallback: {e}")
 
                         if fallback_users:
-                            import difflib
-
-                            query_norm = unidecode.unidecode(assigned_to_name).lower()
-                            scored = []
-                            for user in fallback_users:
-                                name = user.get("name", "")
-                                email = user.get("email", "")
-                                name_norm = unidecode.unidecode(name).lower()
-                                email_norm = unidecode.unidecode(email).lower()
-
-                                score = 0
-                                if query_norm and name_norm:
-                                    if query_norm in name_norm:
-                                        score += 3
-                                    if name_norm.startswith(query_norm):
-                                        score += 2
-                                if query_norm and query_norm in email_norm:
-                                    score += 2
-
-                                ratio = difflib.SequenceMatcher(None, query_norm, name_norm).ratio() if query_norm else 0.0
-                                total_score = score + ratio
-
-                                # Giữ lại các user có điểm hoặc tỷ lệ khá tương đồng
-                                if total_score > 0.5 or score > 0:
-                                    scored.append((total_score, name_norm, user))
-
-                            if not scored:
-                                # Không có gợi ý phù hợp -> lấy top 8 theo tên
-                                for user in fallback_users[:8]:
-                                    name_norm = unidecode.unidecode(user.get("name", "")).lower()
-                                    scored.append((0.1, name_norm, user))
-
-                            scored.sort(key=lambda item: (-item[0], item[1]))
-                            suggestions = [user for _, _, user in scored[:8]]
-
-                            if suggestions:
-                                # Lưu các tham số task để tạo sau khi chọn xong
-                                cl.user_session.set("pending_task_creation", {
-                                    "title": title,
-                                    "due_date": due_date,
-                                    "description": description,
-                                    "priority": priority,
-                                    "tags": tags,
-                                    "assigned_to_name": assigned_to_name
-                                })
-                                await ask_user_selection(suggestions, context="task")
-                                return "⏳ Đang chờ bạn chọn người nhận..."
-
+                            pending_task_info = {
+                                "title": title,
+                                "due_date": due_date,
+                                "description": description,
+                                "priority": priority,
+                                "tags": tags,
+                                "assigned_to_name": assigned_to_name
+                            }
+                            cl.user_session.set("pending_task_creation", pending_task_info)
+                            await ask_user_selection(fallback_users[:10], context="task", pending_task=pending_task_info)
+                            return "⏳ Đang chờ bạn chọn người nhận..."
+                        
                         await cl.Message(content="⚠️ Tạm thời chưa chọn được người nhận, task sẽ tạo không gán ai.").send()
-                    elif len(matched_users) == 1:
-                        # Exact match - use directly
-                        assigned_emails = matched_users[0]['email']
-                        await cl.Message(content=f"✅ Tự động gán cho: **{matched_users[0]['name']}** ({assigned_emails})").send()
-                    else:
-                        # Multiple matches - ask user to select
-                        await cl.Message(content=f"🔍 Tìm thấy {len(matched_users)} người có tên '{assigned_to_name}'. Vui lòng chọn:").send()
-                        # Lưu các tham số task để tạo sau khi chọn xong
-                        cl.user_session.set("pending_task_creation", {
-                            "title": title,
-                            "due_date": due_date,
-                            "description": description,
-                            "priority": priority,
-                            "tags": tags,
-                            "assigned_to_name": assigned_to_name
-                        })
-                        await ask_user_selection(matched_users, context="task")
-                        return "⏳ Đang chờ bạn chọn người nhận..."
             
             # 1. Parse due date using LLM (better than dateutil for Vietnamese)
             due_datetime = await parse_when_to_dt(due_date)
@@ -7076,8 +6850,6 @@ Chỉ trả về các tag (1-3 tag), cách nhau bởi dấu phẩy:"""
         Args:
             task_id: ID của công việc cần đánh dấu hoàn thành
         """
-        import task_manager as tm
-        
         user_email = cl.user_session.get("user_email")
         if not user_email:
             return "❌ Lỗi: Không tìm thấy user_email"
@@ -7106,8 +6878,6 @@ Chỉ trả về các tag (1-3 tag), cách nhau bởi dấu phẩy:"""
         Args:
             task_id: ID của công việc cần xóa
         """
-        import task_manager as tm
-        
         user_email = cl.user_session.get("user_email")
         if not user_email:
             return "❌ Lỗi: Không tìm thấy user_email"
@@ -7150,8 +6920,6 @@ Chỉ trả về các tag (1-3 tag), cách nhau bởi dấu phẩy:"""
             priority: "high", "medium", hoặc "low" (optional)
             tags: Các tag mới, cách nhau bởi dấu phẩy (optional)
         """
-        import task_manager as tm
-        
         user_email = cl.user_session.get("user_email")
         if not user_email:
             return "❌ Lỗi: Không tìm thấy user_email"
@@ -7206,8 +6974,6 @@ Chỉ trả về các tag (1-3 tag), cách nhau bởi dấu phẩy:"""
         
         filter_status: "uncompleted" (Chưa hoàn thành - mặc định), "completed" (Đã xong), hoặc "all" (Tất cả)
         """
-        import task_manager as tm
-        
         user_email = cl.user_session.get("user_email")
         if not user_email:
             return "❌ Lỗi: Không tìm thấy user_email"
@@ -7263,8 +7029,7 @@ Chỉ trả về các tag (1-3 tag), cách nhau bởi dấu phẩy:"""
                 task_id = task['id']
                 acknowledgments = []
                 try:
-                    import task_manager as tm
-                    acks = await asyncio.to_thread(tm.get_task_acknowledgments, task_id)
+                    acks = await asyncio.to_thread(tm.get_acknowledgment_status, task_id)
                     acknowledgments = acks if acks else []
                 except Exception as e:
                     print(f"[Task Display] Error fetching acks for task {task_id}: {e}")
@@ -7292,7 +7057,9 @@ Chỉ trả về các tag (1-3 tag), cách nhau bởi dấu phẩy:"""
                         props={
                             "title": f"📋 Danh sách công việc ({filter_status})",
                             "tasks": tasks_data,
-                            "stats": stats
+                            "stats": stats,
+                            "apiBaseUrl": API_BASE_URL,
+                            "currentUserEmail": user_email
                         }
                     )
                 ]
@@ -8753,8 +8520,6 @@ Chỉ trả về 1 số, không giải thích."""
         Công việc này có thể được xem và đánh dấu 'hoàn thành'.
         (SỬA LỖI V90: Hỗ trợ lặp lại cho đến khi hoàn thành).
         """
-        import task_manager as tm
-        
         user_id_str = cl.user_session.get("user_id_str")
         internal_session_id = cl.user_session.get("chainlit_internal_id")
         
@@ -8887,7 +8652,6 @@ Chỉ trả về 1 số, không giải thích."""
                 return f"❌ Lỗi: Không thể phân tích thời gian '{thoi_gian}'"
 
             # (Logic lưu CSDL và Scheduler - MIGRATED TO PostgreSQL)
-            import task_manager as tm
             task_id = await asyncio.to_thread(
                 tm.create_task,
                 user_email=user_id_str,
@@ -8963,8 +8727,6 @@ Chỉ trả về 1 số, không giải thích."""
         Tìm và hiển thị các công việc (tasks) CHƯA HOÀN THÀNH
         dựa trên một khoảng thời gian (ví dụ: 'ngày mai', 'hôm nay').
         """
-        import task_manager as tm
-        
         llm = cl.user_session.get("llm_logic")
         user_email = cl.user_session.get("user_email")
         
@@ -9029,8 +8791,6 @@ Chỉ trả về 1 số, không giải thích."""
         Tìm và hiển thị các công việc (tasks) CHƯA HOÀN THÀNH
         có ngày HẠN CHÓT (Due Date) ĐÃ QUA (quá hạn).
         """
-        import task_manager as tm
-        
         user_email = cl.user_session.get("user_email")
         if not user_email:
             return "❌ Lỗi: Không tìm thấy user_email"
@@ -9084,7 +8844,6 @@ Chỉ trả về 1 số, không giải thích."""
             - "xem tất cả công việc giao duy"
             - "xem task cá»§a khoa"
         """
-        import task_manager as tm
         import requests
         
         print(f"🔍 [xem_cong_viec_cua] Được gọi với assigned_to_name='{assigned_to_name}'")
@@ -9178,7 +8937,9 @@ Chỉ trả về 1 số, không giải thích."""
                         props={
                             "title": f"Công việc giao cho {assigned_to_name}",
                             "tasks": tasks_data,
-                            "stats": {}
+                            "stats": {},
+                            "apiBaseUrl": API_BASE_URL,
+                            "currentUserEmail": user_email
                         }
                     )
                 ]
@@ -9279,7 +9040,7 @@ Chỉ trả về 1 số, không giải thích."""
             "tool": xoa_nhac_nho
         },
         "luu_thong_tin": {
-            "rule": "(LƯU - ƯU TIÊN 1) CHỈ DÙNG nếu 'input' BẮT ĐẦU BẰNG 'lưu:', 'note:', 'save:', 'ghi chú:'."
+            "rule": "(LƯU - ƯU TIÊN 1) CHỈ DÙNG nếu 'input' BẮT ĐẦU BẰNG 'lưu:', 'note:', 'save:', 'ghi chú:'"
                     "(Ví dụ: 'lưu: pass server là 123')."
                     "NẾU KHỚP VỚI QUY TẮC NÀY, HÃY CHỌN NGAY LẬP TỨC.",
             "tool": luu_thong_tin
@@ -9483,11 +9244,11 @@ BƯỚC 2: Chọn Tool từ Nhóm tương ứng
 Sau khi đã xác định Ý định ở Bước 1, hãy chọn MỘT tool từ nhóm quy tắc tương ứng dưới đây.
 
 ⚠️ QUAN TRỌNG - KHI GỌI TOOL:
-- GIỮ NGUYÊN các từ khóa quan trọng từ input gốc của user
-- TUYỆT ĐỐI KHÔNG được bỏ các từ: "ảnh", "hình", "file", "word", "excel", "pdf"
-- VD: "cho anh du lich ha noi" → gọi hoi_thong_tin với "anh du lich ha noi" (GIỮ chữ "anh")
-- VD: "xem ds file word" → gọi hoi_thong_tin với "file word" (GIỮ cả "file" và "word")
-- Chỉ làm sạch ngữ pháp, KHÔNG bỏ từ khóa quan trọng!
+    - GIỮ NGUYÊN các từ khóa quan trọng từ input gốc của user
+    - TUYỆT ĐỐI KHÔNG được bỏ các từ: "ảnh", "hình", "file", "word", "excel", "pdf"
+    - VD: "cho anh du lich ha noi" → gọi hoi_thong_tin với "anh du lich ha noi" (GIỮ chữ "anh")
+    - VD: "xem ds file word" → gọi hoi_thong_tin với "file word" (GIỮ cả "file" và "word")
+    - Chỉ làm sạch ngữ pháp, KHÔNG bỏ từ khóa quan trọng!
 
 == NHÓM 'ASKING' ==
 (Nếu Ý định là 'ASKING', chỉ chọn 1 tool từ đây)
@@ -9828,7 +9589,7 @@ async def on_message(message: cl.Message):
             try:
                 # Check API for pending message
                 response = requests.post(
-                    "http://127.0.0.1:8001/api/get-pending-message",
+                    "http://127.0.0.1:9002/api/get-pending-message",
                     json={"user_email": user_email},
                     timeout=2
                 )
@@ -9881,6 +9642,86 @@ async def on_message(message: cl.Message):
             except ValueError:
                 await cl.Message(content="❌ Định dạng không hợp lệ. Vui lòng nhập số cách nhau bởi dấu phẩy (vd: 1,3,5)").send()
                 return
+        
+        # ----- 0.2) Xử lý command !confirm_users: từ UI chọn nhiều người -----
+        text_raw = (message.content or "").strip()
+        if text_raw.startswith("!confirm_users:"):
+            emails_str = text_raw.replace("!confirm_users:", "").strip()
+            if emails_str:
+                # Lưu vào session
+                cl.user_session.set("selected_assigned_to", emails_str)
+                
+                # Kiểm tra pending task creation
+                pending_task = cl.user_session.get("pending_task_creation")
+                if pending_task:
+                    email_list = [e.strip() for e in emails_str.split(',') if e.strip()]
+                    
+                    # Lấy tên từ email
+                    all_users = await asyncio.to_thread(tm.get_all_users)
+                    user_map = {u['email']: u.get('name') or u['email'].split('@')[0] for u in all_users}
+                    names = [user_map.get(e, e.split('@')[0]) for e in email_list]
+                    
+                    await cl.Message(content=f"✅ Đã chọn {len(email_list)} người: **{', '.join(names)}**\n\n⏳ Đang tạo task...").send()
+                    
+                    # Clear pending task
+                    cl.user_session.set("pending_task_creation", None)
+                    
+                    # Tạo task
+                    try:
+                        title = pending_task.get("title", "Công việc mới")
+                        due_date = pending_task.get("due_date", "")
+                        description = pending_task.get("description", "")
+                        priority = pending_task.get("priority", "medium")
+                        tags = pending_task.get("tags", "")
+                        
+                        user_email = cl.user_session.get("user_email")
+                        llm = cl.user_session.get("llm_logic")
+                        
+                        # Parse due date
+                        due_datetime = None
+                        if due_date:
+                            due_datetime = await parse_when_to_dt(due_date)
+                        
+                        # Parse tags
+                        tags_list = [t.strip() for t in tags.split(',') if t.strip()] if tags else []
+                        
+                        # Create task
+                        task_id = await asyncio.to_thread(
+                            tm.create_task,
+                            user_email=user_email,
+                            title=title,
+                            description=description,
+                            due_date=due_datetime,
+                            priority=priority,
+                            tags=tags_list,
+                            assigned_to=emails_str,
+                            assigned_by=user_email
+                        )
+                        
+                        if task_id:
+                            # Create acknowledgment requests
+                            for email in email_list:
+                                await asyncio.to_thread(tm.create_acknowledgment_request, task_id, email)
+                            
+                            due_str = due_datetime.strftime('%d/%m/%Y %H:%M') if due_datetime else "Chưa đặt"
+                            await cl.Message(content=f"""✅ **Đã tạo công việc #{task_id}**
+
+📝 {title}
+⏰ Hạn: {due_str}
+🎯 Priority: {priority.upper()}
+🏷️ Tags: {', '.join(tags_list) if tags_list else 'personal'}
+👥 Giao cho: {', '.join(names)}
+""").send()
+                        else:
+                            await cl.Message(content="❌ Lỗi: Không thể tạo task").send()
+                    except Exception as e:
+                        await cl.Message(content=f"❌ Lỗi khi tạo task: {e}").send()
+                        traceback.print_exc()
+                else:
+                    await cl.Message(content=f"✅ Đã lưu lựa chọn: **{emails_str}**").send()
+            else:
+                await cl.Message(content="❌ Không có email nào được chọn").send()
+            return
         
         # ----- 1) Kiểm tra EDIT NOTE MODE -----
         editing_note_id = cl.user_session.get("editing_note_id")
@@ -9991,15 +9832,13 @@ async def on_message(message: cl.Message):
         print(f"[on_message] User={user_id_str} Session={session_id} text={text!r}")
         chat_history = cl.user_session.get("chat_history", []) 
         try:
-            global TASK_ACK_STATUS
             user_id_str_esc = cl.user_session.get("user_id_str")
-            # 1. ACK escalation (logic cũ)
-            if user_id_str_esc in ACTIVE_ESCALATIONS:
-                if not ACTIVE_ESCALATIONS[user_id_str_esc].get("acked"):
-                    ACTIVE_ESCALATIONS[user_id_str_esc]["acked"] = True
-                    print(f"[Escalation] ACK dừng leo thang cho USER {user_id_str_esc}")
+            # 1. ACK escalation (logic cũ) - now using reminder_manager API
+            if not rm.is_escalation_acked(user_id_str_esc):
+                rm.set_escalation_acked(user_id_str_esc, True)
+                print(f"[Escalation] ACK dừng leo thang cho USER {user_id_str_esc}")
             
-            # 2. ACK tất cả task notifications của user (logic mới)
+            # 2. ACK tất cả task notifications của user (logic mới) - using tnm API
             user_db_path = os.path.join(BASE_DIR, "user_data", "users.sqlite")
             conn = sqlite3.connect(user_db_path)
             cursor = conn.cursor()
@@ -10011,8 +9850,7 @@ async def on_message(message: cl.Message):
             conn.close()
             
             for (task_id,) in pending_tasks:
-                ack_key = f"{user_id_str_esc}:{task_id}"
-                TASK_ACK_STATUS[ack_key] = True
+                tnm.set_task_ack_status(user_id_str_esc, task_id, True)
                 print(f"[Task ACK] User {user_id_str_esc} đã phản hồi → Ngừng nhắc task #{task_id}")
                 
                 # Cancel all taskpush jobs for this task
@@ -10459,8 +10297,6 @@ async def on_select_user(action: cl.Action):
             user_email = cl.user_session.get("user_email")
             
             # Re-trigger xem_cong_viec_cua with selected email
-            import task_manager as tm
-            
             tasks = await asyncio.to_thread(
                 tm.get_tasks,
                 user_email=None,
@@ -10540,7 +10376,9 @@ async def on_select_user(action: cl.Action):
                         props={
                             "title": f"Công việc giao cho {target_name}",
                             "tasks": task_data,
-                            "stats": {}
+                            "stats": {},
+                            "apiBaseUrl": API_BASE_URL,
+                            "currentUserEmail": user_email
                         }
                     )
                 ]
@@ -10565,8 +10403,6 @@ async def on_select_user(action: cl.Action):
             if tool_name == "dat_lich_cong_viec":
                 # Xử lý cho dat_lich_cong_viec
                 try:
-                    import task_manager as tm
-                    
                     user_id_str = cl.user_session.get("user_id_str")
                     internal_session_id = cl.user_session.get("chainlit_internal_id")
                     vectorstore = cl.user_session.get("vectorstore")
@@ -10695,8 +10531,6 @@ async def on_select_user(action: cl.Action):
             else:
                 # Xử lý cho tao_cong_viec (logic cũ)
                 try:
-                    import task_manager as tm
-                    
                     user_email = cl.user_session.get("user_email")
                     llm = cl.user_session.get("llm_logic")
                     
@@ -10793,6 +10627,98 @@ Chỉ trả về các tag (1-3 tag), cách nhau bởi dấu phẩy:"""
     except Exception as e:
         await cl.Message(content=f"❌ Lỗi: {e}").send()
 
+@cl.action_callback("select_users_confirmed")
+async def on_select_users_confirmed(action: cl.Action):
+    """Handle multiple users selection confirmed from UI (TaskFilterPanel)."""
+    try:
+        emails_str = action.payload.get("emails", "")  # Comma-separated emails
+        names_str = action.payload.get("names", "")
+        context = action.payload.get("context", "task")
+        
+        if not emails_str:
+            await cl.Message(content="❌ Lỗi: Không có email nào được chọn").send()
+            return
+        
+        # Store selected emails in session (for task creation)
+        cl.user_session.set("selected_assigned_to", emails_str)
+        cl.user_session.set("last_assigned_users", emails_str)
+        
+        # Kiểm tra xem có pending task creation không
+        pending_task = cl.user_session.get("pending_task_creation")
+        if pending_task and context == "task":
+            email_list = [e.strip() for e in emails_str.split(',') if e.strip()]
+            await cl.Message(content=f"✅ Đã chọn {len(email_list)} người: **{names_str}**\n\n⏳ Đang tạo task...").send()
+            
+            # Clear pending task
+            cl.user_session.set("pending_task_creation", None)
+            
+            # Tạo task với nhiều người
+            try:
+                title = pending_task.get("title", "Công việc mới")
+                due_date = pending_task.get("due_date", "")
+                description = pending_task.get("description", "")
+                priority = pending_task.get("priority", "medium")
+                tags = pending_task.get("tags", "")
+                
+                user_email = cl.user_session.get("user_email")
+                llm = cl.user_session.get("llm_logic")
+                
+                if not user_email or not llm:
+                    await cl.Message(content="❌ Lỗi: Không tìm thấy thông tin session").send()
+                    return
+                
+                # Parse due date
+                due_datetime = None
+                if due_date:
+                    try:
+                        from dateutil import parser as dtparser
+                        due_datetime = dtparser.parse(due_date)
+                    except:
+                        pass
+                
+                # Parse tags
+                tags_list = [t.strip() for t in tags.split(',') if t.strip()] if tags else []
+                
+                # Create task
+                task_id = await asyncio.to_thread(
+                    tm.create_task,
+                    user_email=user_email,
+                    title=title,
+                    description=description,
+                    due_date=due_datetime,
+                    priority=priority,
+                    tags=tags_list,
+                    assigned_to=emails_str,  # Multiple emails comma-separated
+                    assigned_by=user_email
+                )
+                
+                if task_id:
+                    # Create acknowledgment requests for each assignee
+                    for email in email_list:
+                        await asyncio.to_thread(tm.create_acknowledgment_request, task_id, email)
+                    
+                    due_str = due_datetime.strftime('%d/%m/%Y %H:%M') if due_datetime else "Chưa đặt"
+                    await cl.Message(content=f"""✅ **Đã tạo công việc #{task_id}**
+
+📝 {title}
+⏰ Hạn: {due_str}
+🎯 Priority: {priority.upper()}
+🏷️ Tags: {', '.join(tags_list) if tags_list else 'personal'}
+👥 Giao cho: {emails_str}
+""").send()
+                else:
+                    await cl.Message(content="❌ Lỗi: Không thể tạo task").send()
+                    
+            except Exception as e:
+                await cl.Message(content=f"❌ Lỗi khi tạo task: {e}").send()
+                import traceback
+                traceback.print_exc()
+        else:
+            await cl.Message(content=f"✅ Đã chọn: **{names_str}**\n\nBây giờ hãy tiếp tục...").send()
+        
+    except Exception as e:
+        await cl.Message(content=f"❌ Lỗi: {e}").send()
+
 @cl.action_callback("select_multiple")
 async def on_select_multiple(action: cl.Action):
     """Handle multiple users selection."""
@@ -10855,17 +10781,14 @@ async def on_acknowledge_task(action: cl.Action):
             await cl.Message(content="❌ Lỗi: Không tìm thấy user_email").send()
             return
         
-        import task_manager as tm
-        global TASK_ACK_STATUS
         user_key = user_email.lower()
         
         # Acknowledge task
         success = await asyncio.to_thread(tm.acknowledge_task, task_id, user_email)
         
         if success:
-            # Đánh dấu ACK để poller dừng nhắc
-            ack_key = f"{user_key}:{task_id}"
-            TASK_ACK_STATUS[ack_key] = True
+            # Đánh dấu ACK để poller dừng nhắc - using tnm API
+            tnm.set_task_ack_status(user_key, task_id, True)
             await asyncio.to_thread(_mark_notifications_sent_by_task_sync, user_key, task_id)
             
             # Get task info
@@ -10895,15 +10818,33 @@ async def on_acknowledge_task(action: cl.Action):
 async def on_view_tasks(action: cl.Action):
     """Hiển thị TaskGrid để xem và edit tasks."""
     try:
-        import task_manager as tm
         user_email = cl.user_session.get("user_email")
-        tasks = await asyncio.to_thread(tm.get_tasks, user_email=user_email, status="pending")
+        # ✅ FIX: Không filter status, lấy tất cả tasks chưa completed
+        all_tasks = await asyncio.to_thread(tm.get_tasks, user_email=user_email)
+        # Filter locally: lấy tất cả tasks chưa completed
+        tasks = [t for t in all_tasks if t.get('status') != 'completed']
+        
+        # Tính stats cho TaskGrid
+        stats = {
+            'total': len(tasks),
+            'pending_acceptance': len([t for t in tasks if t.get('status') == 'pending_acceptance']),
+            'in_progress': len([t for t in tasks if t.get('status') == 'in_progress']),
+            'pending': len([t for t in tasks if t.get('status') == 'pending']),
+            'completed': len([t for t in all_tasks if t.get('status') == 'completed']),
+            'high_priority': len([t for t in tasks if t.get('priority') == 'high'])
+        }
         
         # Tạo CustomElement với TaskGrid
+        import time
+        cache_buster = int(time.time())  # ✅ FIX: Force browser reload JSX
         grid_html = f"""
-        <link rel="stylesheet" href="/public/elements/TaskGrid.css">
-        <script src="/public/elements/TaskGrid.jsx" type="text/babel"></script>
-        <div id="task-grid-root" data-tasks='{json.dumps(tasks, ensure_ascii=False)}'></div>
+        <link rel="stylesheet" href="/public/elements/TaskGrid.css?v={cache_buster}">
+        <script src="/public/elements/TaskGrid.jsx?v={cache_buster}" type="text/babel"></script>
+        <div id="task-grid-root" 
+             data-tasks='{json.dumps(tasks, ensure_ascii=False)}' 
+             data-stats='{json.dumps(stats, ensure_ascii=False)}'
+             data-current-user-email='{user_email}'
+             data-api-base-url='{API_BASE_URL}'></div>
         """
         
         element = CustomElement(
@@ -10941,7 +10882,6 @@ async def on_edit_single_task(action: cl.Action):
 
         task_id = int(task_id_value)
         
-        import task_manager as tm
         task = await asyncio.to_thread(tm.get_task_by_id, task_id)
         
         if not task:

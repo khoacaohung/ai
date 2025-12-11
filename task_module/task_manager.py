@@ -3,9 +3,16 @@ Task Manager Module - PostgreSQL Version
 Enhanced với Priority, Tags, Assignment
 """
 import os
+import sys
 import json
 from typing import List, Optional, Dict
 from datetime import datetime
+
+# Thêm parent directory vào path để import postgres_utils
+BASE_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+if BASE_DIR not in sys.path:
+    sys.path.insert(0, BASE_DIR)
+
 from postgres_utils import execute_query
 
 # =========================================================
@@ -17,12 +24,11 @@ TASK_STATUS_IN_PROGRESS = "in_progress"            # Đã xác nhận, đang th�
 TASK_STATUS_COMPLETED = "completed"                # Hoàn thành
 
 def get_all_users() -> List[Dict]:
-    """Lấy danh sách tất cả users từ SQLite (users.sqlite)"""
+    """Lấy danh sách tất cả users (email + name) từ SQLite (users.sqlite)"""
     import sqlite3
-    import os
     
     # Path to SQLite users database
-    db_path = os.path.join(os.path.dirname(__file__), "user_data", "users.sqlite")
+    db_path = os.path.join(BASE_DIR, "user_data", "users.sqlite")
     
     try:
         conn = sqlite3.connect(db_path)
@@ -208,7 +214,8 @@ def update_task(
     priority: Optional[str] = None,
     tags: Optional[List[str]] = None,
     assigned_to: Optional[str] = None,
-    recurrence_rule: Optional[str] = None
+    recurrence_rule: Optional[str] = None,
+    status: Optional[str] = None
 ) -> bool:
     """Cập nhật task"""
     updates = []
@@ -246,79 +253,40 @@ def update_task(
         updates.append("recurrence_rule = %s")
         params.append(recurrence_rule)
     
+    if status is not None:
+        updates.append("status = %s")
+        params.append(status)
+    
     if not updates:
         return False
     
     updates.append("updated_at = NOW()")
     
-    # Kiểm tra xem task có tồn tại và user có quyền update không
-    check_query = "SELECT id, user_email, assigned_by FROM tasks WHERE id = %s"
-    check_result = execute_query(check_query, params=(task_id,), fetch=True)
+    query = f"UPDATE tasks SET {', '.join(updates)} WHERE id = %s AND (user_email = %s OR assigned_by = %s OR assigned_to LIKE %s)"
+    params.extend([task_id, user_email, user_email, f'%{user_email}%'])
     
-    if not check_result:
-        print(f"⚠️ [Task Manager] Task #{task_id} không tồn tại")
-        return False
-    
-    task_info = check_result[0]
-    task_user_email = task_info.get('user_email')
-    task_assigned_by = task_info.get('assigned_by')
-    
-    # Cho phép update nếu:
-    # 1. User là người tạo task (user_email)
-    # 2. User là người giao task (assigned_by)
-    # 3. Hoặc bỏ qua check user nếu không match (cho phép admin/owner)
-    if user_email not in [task_user_email, task_assigned_by]:
-        print(f"⚠️ [Task Manager] User {user_email} không có quyền update task #{task_id} (owner: {task_user_email}, assigner: {task_assigned_by})")
-        # Vẫn cho phép update (bỏ qua check user)
-    
-    # Execute update không cần check user (vì đã check ở trên)
-    query = f"UPDATE tasks SET {', '.join(updates)} WHERE id = %s"
-    params.append(task_id)
-    
-    try:
-        execute_query(query, params=tuple(params), fetch=False)
-        print(f"✅ [Task Manager] Đã update task #{task_id}")
-        return True
-    except Exception as e:
-        print(f"❌ [Task Manager] Error updating task #{task_id}: {e}")
-        return False
+    execute_query(query, params=tuple(params), fetch=False)
+    return True
 
 def complete_task(task_id: int, user_email: str) -> bool:
     """Đánh dấu task hoàn thành"""
-    # Kiểm tra task tồn tại
-    check_query = "SELECT id FROM tasks WHERE id = %s"
-    result = execute_query(check_query, params=(task_id,), fetch=True)
-    if not result:
-        print(f"⚠️ [Task Manager] Task #{task_id} không tồn tại")
-        return False
-    
-    query = "UPDATE tasks SET status = 'completed', updated_at = NOW() WHERE id = %s"
-    execute_query(query, params=(task_id,), fetch=False)
-    print(f"✅ [Task Manager] Đã hoàn thành task #{task_id}")
+    query = "UPDATE tasks SET status = 'completed', updated_at = NOW() WHERE id = %s AND (user_email = %s OR assigned_to = %s)"
+    execute_query(query, params=(task_id, user_email, user_email), fetch=False)
     return True
 
 def delete_task(task_id: int, user_email: str) -> bool:
     """Xóa task"""
     # Kiểm tra task có tồn tại trước
-    check_query = "SELECT id, user_email, assigned_by FROM tasks WHERE id = %s"
-    result = execute_query(check_query, params=(task_id,), fetch=True)
+    check_query = "SELECT id FROM tasks WHERE id = %s AND (user_email = %s OR assigned_by = %s)"
+    result = execute_query(check_query, params=(task_id, user_email, user_email), fetch=True)
     
     if not result:
-        print(f"⚠️ [Task Manager] Task #{task_id} không tồn tại")
+        print(f"⚠️ [Task Manager] Task #{task_id} không tồn tại hoặc không thuộc về {user_email}")
         return False
     
-    task_info = result[0]
-    task_user_email = task_info.get('user_email')
-    task_assigned_by = task_info.get('assigned_by')
-    
-    # Cho phép xóa nếu user là người tạo hoặc người giao
-    if user_email not in [task_user_email, task_assigned_by]:
-        print(f"⚠️ [Task Manager] User {user_email} không có quyền xóa task #{task_id} (owner: {task_user_email}, assigner: {task_assigned_by})")
-        # Vẫn cho phép xóa (bypass check)
-    
     # Xóa task
-    query = "DELETE FROM tasks WHERE id = %s"
-    execute_query(query, params=(task_id,), fetch=False)
+    query = "DELETE FROM tasks WHERE id = %s AND (user_email = %s OR assigned_by = %s)"
+    execute_query(query, params=(task_id, user_email, user_email), fetch=False)
     print(f"✅ [Task Manager] Đã xóa task #{task_id}")
     return True
 
@@ -450,53 +418,18 @@ def acknowledge_task(task_id: int, user_email: str) -> bool:
     Returns True if acknowledged successfully.
     """
     try:
-        # 0. Kiểm tra task tồn tại
-        check_task = execute_query(
-            "SELECT id, status, assigned_to FROM tasks WHERE id = %s",
-            params=(task_id,),
-            fetch=True
+        # 1. Cập nhật acknowledgment
+        execute_query(
+            """
+            UPDATE task_acknowledgments
+            SET acknowledged = TRUE, acknowledged_at = NOW()
+            WHERE task_id = %s AND user_email = %s
+            """,
+            params=(task_id, user_email)
         )
-        if not check_task:
-            print(f"⚠️ [Task Ack] Task #{task_id} không tồn tại")
-            return False
-        
-        task_info = check_task[0]
-        assigned_to = task_info.get('assigned_to', '')
-        
-        # Kiểm tra user có trong danh sách được giao không
-        assigned_list = [e.strip() for e in (assigned_to or '').split(',') if e.strip()]
-        if user_email not in assigned_list:
-            print(f"⚠️ [Task Ack] User {user_email} không được giao task #{task_id} (assigned_to: {assigned_to})")
-            # Vẫn tiếp tục - cho phép acknowledge
-        
-        # 1. Kiểm tra xem đã có record acknowledgment chưa
-        existing_ack = execute_query(
-            "SELECT * FROM task_acknowledgments WHERE task_id = %s AND user_email = %s",
-            params=(task_id, user_email),
-            fetch=True
-        )
-        
-        if existing_ack:
-            # Cập nhật acknowledgment
-            execute_query(
-                """
-                UPDATE task_acknowledgments
-                SET acknowledged = TRUE, acknowledged_at = NOW()
-                WHERE task_id = %s AND user_email = %s
-                """,
-                params=(task_id, user_email)
-            )
-        else:
-            # Tạo mới acknowledgment
-            execute_query(
-                """
-                INSERT INTO task_acknowledgments (task_id, user_email, acknowledged, acknowledged_at)
-                VALUES (%s, %s, TRUE, NOW())
-                """,
-                params=(task_id, user_email)
-            )
         
         # 2. Cập nhật task status sang 'in_progress'
+        # CHỈ update nếu status đang là 'pending_acceptance'
         execute_query(
             """
             UPDATE tasks

@@ -52,7 +52,7 @@ from docx import Document
 import note_manager  # Module quản lý ghi chú (không dùng cl)
 import file_manager  # Module quản lý file (không dùng cl)
 import reminder_manager as rm  # Module quản lý reminders
-import task_manager as tm  # Module quản lý tasks
+from task_module import task_manager as tm  # Module quản lý tasks (refactored)
 import user_auth_postgres as uap  # Module quản lý users PostgreSQL
 import firebase_admin
 from firebase_admin import credentials, messaging
@@ -722,49 +722,75 @@ async def search_users_by_name(name_query: str) -> List[Dict]:
     if not collected:
         return []
 
-    # --- 3) Lọc & xếp hạng theo mức độ tương đồng (cải thiện) ---
+    # --- 3) Lọc & xếp hạng theo mức độ tương đồng (CẢI THIỆN - Yêu cầu khớp TẤT CẢ từ) ---
     matches = []
+    query_words = query_norm.split()  # Tách query thành các từ
+    
     for user in collected:
         name = user.get("name") or ""
         email = user.get("email") or ""
         name_norm = unidecode.unidecode(name).lower()
         email_norm = unidecode.unidecode(email).lower()
+        name_tokens = name_norm.split()
+        email_username = email_norm.split('@')[0]
 
         # Điểm ưu tiên: match chính xác, bắt đầu, chứa, hoặc fuzzy
         score = 0
         
-        # Exact match (highest priority)
-        if query_norm == name_norm or query_norm == email_norm:
-            score += 10
-        
-        # Match full name or email contains query
-        if query_norm in name_norm:
-            score += 5
-        if query_norm in email_norm:
-            score += 4
-        
-        # Match name starts with query
-        if name_norm.startswith(query_norm):
-            score += 3
-        
-        # Match individual name parts (first, middle, last name)
-        name_tokens = name_norm.split()
-        for token in name_tokens:
-            if token == query_norm:  # Exact token match
-                score += 6
-            elif token.startswith(query_norm):  # Token starts with query
+        # --- BƯỚC 1: Kiểm tra TẤT CẢ các từ trong query có xuất hiện không ---
+        # Nếu query có nhiều từ (vd: "duy khoa"), YÊU CẦU tất cả các từ phải có trong tên
+        if len(query_words) > 1:
+            all_words_found = all(
+                any(qword in token for token in name_tokens) or
+                qword in email_username
+                for qword in query_words
+            )
+            
+            # Nếu không tìm thấy tất cả các từ, BỎ QUA user này
+            if not all_words_found:
+                continue  # QUAN TRỌNG: Bỏ qua user này hoàn toàn
+            
+            # Tính điểm dựa trên số từ khớp chính xác
+            exact_word_matches = sum(1 for qword in query_words if qword in name_tokens)
+            score += exact_word_matches * 8
+            
+            # Thưởng nếu khớp đúng thứ tự (cụm từ liền kề)
+            if query_norm in name_norm:
+                score += 15
+        else:
+            # Query chỉ có 1 từ - áp dụng logic cũ
+            # Exact match (highest priority)
+            if query_norm == name_norm or query_norm == email_norm:
+                score += 10
+            
+            # Match full name or email contains query
+            if query_norm in name_norm:
+                score += 5
+            if query_norm in email_norm:
                 score += 4
-            elif query_norm in token:  # Token contains query
-                score += 2
+            
+            # Match name starts with query
+            if name_norm.startswith(query_norm):
+                score += 3
+            
+            # Match individual name parts
+            for token in name_tokens:
+                if token == query_norm:  # Exact token match
+                    score += 6
+                elif token.startswith(query_norm):  # Token starts with query
+                    score += 4
+                elif query_norm in token:  # Token contains query
+                    score += 2
+            
+            # Match email parts
+            if query_norm == email_username:
+                score += 5
+            elif query_norm in email_username:
+                score += 3
         
-        # Match email parts (before @)
-        email_username = email_norm.split('@')[0]
-        if query_norm == email_username:
-            score += 5
-        elif query_norm in email_username:
-            score += 3
-        
-        matches.append((score, name.lower(), user))
+        # Chỉ thêm vào matches nếu có điểm > 0
+        if score > 0:
+            matches.append((score, name.lower(), user))
 
     # Nếu tất cả score = 0, fallback fuzzy nhẹ bằng difflib
     if matches and all(score == 0 for score, _, _ in matches):
@@ -806,7 +832,7 @@ async def ask_user_selection(users: List[Dict], context: str = "task") -> Option
     user_email = cl.user_session.get("user_email", "")
     
     # Fetch all tasks created by current user
-    import task_manager as tm
+    from task_module import task_manager as tm
     all_tasks = tm.get_tasks(user_email)
     
     # Convert datetime objects to strings for JSON serialization (both users and tasks)
@@ -860,7 +886,8 @@ async def ask_user_selection(users: List[Dict], context: str = "task") -> Option
                     "title": f"📋 Danh sách công việc ({len(all_tasks)})",
                     "tasks": tasks_clean,
                     "stats": {},
-                    "showFilters": True  # Show filters by default when called from user selection
+                    "showFilters": True,  # Show filters by default when called from user selection
+                    "currentUserEmail": user_email
                 }
             )
         ]
@@ -6862,7 +6889,7 @@ async def setup_chat_session(user: cl.User):
             tags: Các tag phân loại, cách nhau bởi dấu phẩy (vd: "urgent, meeting")
             assigned_to_name: TÊN người được giao (VD: "Nguyễn Văn A") - hệ thống sẽ tự tìm email
         """
-        import task_manager as tm
+        from task_module import task_manager as tm
         
         user_email = cl.user_session.get("user_email")
         llm = cl.user_session.get("llm_logic")
@@ -7065,7 +7092,7 @@ Chỉ trả về các tag (1-3 tag), cách nhau bởi dấu phẩy:"""
         Args:
             task_id: ID của công việc cần đánh dấu hoàn thành
         """
-        import task_manager as tm
+        from task_module import task_manager as tm
         
         user_email = cl.user_session.get("user_email")
         if not user_email:
@@ -7095,7 +7122,7 @@ Chỉ trả về các tag (1-3 tag), cách nhau bởi dấu phẩy:"""
         Args:
             task_id: ID của công việc cần xóa
         """
-        import task_manager as tm
+        from task_module import task_manager as tm
         
         user_email = cl.user_session.get("user_email")
         if not user_email:
@@ -7139,7 +7166,7 @@ Chỉ trả về các tag (1-3 tag), cách nhau bởi dấu phẩy:"""
             priority: "high", "medium", hoặc "low" (optional)
             tags: Các tag mới, cách nhau bởi dấu phẩy (optional)
         """
-        import task_manager as tm
+        from task_module import task_manager as tm
         
         user_email = cl.user_session.get("user_email")
         if not user_email:
@@ -7195,7 +7222,7 @@ Chỉ trả về các tag (1-3 tag), cách nhau bởi dấu phẩy:"""
         
         filter_status: "uncompleted" (Chưa hoàn thành - mặc định), "completed" (Đã xong), hoặc "all" (Tất cả)
         """
-        import task_manager as tm
+        from task_module import task_manager as tm
         
         user_email = cl.user_session.get("user_email")
         if not user_email:
@@ -7252,7 +7279,7 @@ Chỉ trả về các tag (1-3 tag), cách nhau bởi dấu phẩy:"""
                 task_id = task['id']
                 acknowledgments = []
                 try:
-                    import task_manager as tm
+                    from task_module import task_manager as tm
                     acks = await asyncio.to_thread(tm.get_task_acknowledgments, task_id)
                     acknowledgments = acks if acks else []
                 except Exception as e:
@@ -7281,7 +7308,8 @@ Chỉ trả về các tag (1-3 tag), cách nhau bởi dấu phẩy:"""
                         props={
                             "title": f"📋 Danh sách công việc ({filter_status})",
                             "tasks": tasks_data,
-                            "stats": stats
+                            "stats": stats,
+                            "currentUserEmail": user_email
                         }
                     )
                 ]
@@ -8745,7 +8773,7 @@ Chỉ trả về 1 số, không giải thích."""
         Công việc này có thể được xem và đánh dấu 'hoàn thành'.
         (SỬA LỖI V90: Hỗ trợ lặp lại cho đến khi hoàn thành).
         """
-        import task_manager as tm
+        from task_module import task_manager as tm
         
         user_id_str = cl.user_session.get("user_id_str")
         internal_session_id = cl.user_session.get("chainlit_internal_id")
@@ -8879,7 +8907,7 @@ Chỉ trả về 1 số, không giải thích."""
                 return f"❌ Lỗi: Không thể phân tích thời gian '{thoi_gian}'"
 
             # (Logic lưu CSDL và Scheduler - MIGRATED TO PostgreSQL)
-            import task_manager as tm
+            from task_module import task_manager as tm
             task_id = await asyncio.to_thread(
                 tm.create_task,
                 user_email=user_id_str,
@@ -8955,7 +8983,7 @@ Chỉ trả về 1 số, không giải thích."""
         Tìm và hiển thị các công việc (tasks) CHƯA HOÀN THÀNH
         dựa trên một khoảng thời gian (ví dụ: 'ngày mai', 'hôm nay').
         """
-        import task_manager as tm
+        from task_module import task_manager as tm
         
         llm = cl.user_session.get("llm_logic")
         user_email = cl.user_session.get("user_email")
@@ -9021,7 +9049,7 @@ Chỉ trả về 1 số, không giải thích."""
         Tìm và hiển thị các công việc (tasks) CHƯA HOÀN THÀNH
         có ngày HẠN CHÓT (Due Date) ĐÃ QUA (quá hạn).
         """
-        import task_manager as tm
+        from task_module import task_manager as tm
         
         user_email = cl.user_session.get("user_email")
         if not user_email:
@@ -9076,7 +9104,7 @@ Chỉ trả về 1 số, không giải thích."""
             - "xem tất cả công việc giao duy"
             - "xem task của khoa"
         """
-        import task_manager as tm
+        from task_module import task_manager as tm
         import requests
         
         print(f"🔍 [xem_cong_viec_cua] Được gọi với assigned_to_name='{assigned_to_name}'")
@@ -9170,7 +9198,8 @@ Chỉ trả về 1 số, không giải thích."""
                         props={
                             "title": f"Công việc giao cho {assigned_to_name}",
                             "tasks": tasks_data,
-                            "stats": {}
+                            "stats": {},
+                            "currentUserEmail": user_email
                         }
                     )
                 ]
@@ -10451,7 +10480,7 @@ async def on_select_user(action: cl.Action):
             user_email = cl.user_session.get("user_email")
             
             # Re-trigger xem_cong_viec_cua with selected email
-            import task_manager as tm
+            from task_module import task_manager as tm
             
             tasks = await asyncio.to_thread(
                 tm.get_tasks,
@@ -10532,7 +10561,8 @@ async def on_select_user(action: cl.Action):
                         props={
                             "title": f"Công việc giao cho {target_name}",
                             "tasks": task_data,
-                            "stats": {}
+                            "stats": {},
+                            "currentUserEmail": user_email
                         }
                     )
                 ]
@@ -10557,7 +10587,7 @@ async def on_select_user(action: cl.Action):
             if tool_name == "dat_lich_cong_viec":
                 # Xử lý cho dat_lich_cong_viec
                 try:
-                    import task_manager as tm
+                    from task_module import task_manager as tm
                     
                     user_id_str = cl.user_session.get("user_id_str")
                     internal_session_id = cl.user_session.get("chainlit_internal_id")
@@ -10687,7 +10717,7 @@ async def on_select_user(action: cl.Action):
             else:
                 # Xử lý cho tao_cong_viec (logic cũ)
                 try:
-                    import task_manager as tm
+                    from task_module import task_manager as tm
                     
                     user_email = cl.user_session.get("user_email")
                     llm = cl.user_session.get("llm_logic")
@@ -10847,7 +10877,7 @@ async def on_acknowledge_task(action: cl.Action):
             await cl.Message(content="❌ Lỗi: Không tìm thấy user_email").send()
             return
         
-        import task_manager as tm
+        from task_module import task_manager as tm
         global TASK_ACK_STATUS
         user_key = user_email.lower()
         
@@ -10887,26 +10917,36 @@ async def on_acknowledge_task(action: cl.Action):
 async def on_view_tasks(action: cl.Action):
     """Hiển thị TaskGrid để xem và edit tasks."""
     try:
-        import task_manager as tm
+        from task_module import task_manager as tm
         user_email = cl.user_session.get("user_email")
         tasks = await asyncio.to_thread(tm.get_tasks, user_email=user_email, status="pending")
         
-        # Tạo CustomElement với TaskGrid
-        grid_html = f"""
-        <link rel="stylesheet" href="/public/elements/TaskGrid.css">
-        <script src="/public/elements/TaskGrid.jsx" type="text/babel"></script>
-        <div id="task-grid-root" data-tasks='{json.dumps(tasks)}'></div>
-        """
+        # Convert datetime objects to strings
+        def convert_datetime_to_str(obj):
+            if isinstance(obj, dict):
+                return {k: convert_datetime_to_str(v) for k, v in obj.items()}
+            elif isinstance(obj, list):
+                return [convert_datetime_to_str(item) for item in obj]
+            elif isinstance(obj, datetime):
+                return obj.strftime('%d/%m/%Y %H:%M')
+            else:
+                return obj
         
-        element = CustomElement(
-            name="TaskGrid",
-            content=grid_html,
-            display="inline"
-        )
+        tasks_clean = convert_datetime_to_str(tasks)
         
         await cl.Message(
             content=f"✅ Đã hiển thị {len(tasks)} công việc trong grid tương tác",
-            elements=[element]
+            elements=[
+                cl.CustomElement(
+                    name="TaskGrid",
+                    props={
+                        "title": f"📋 Công việc của bạn ({len(tasks)})",
+                        "tasks": tasks_clean,
+                        "stats": {},
+                        "currentUserEmail": user_email
+                    }
+                )
+            ]
         ).send()
         
     except Exception as e:
@@ -10932,30 +10972,41 @@ async def on_edit_single_task(action: cl.Action):
             return
 
         task_id = int(task_id_value)
+        user_email = cl.user_session.get("user_email", "")
         
-        import task_manager as tm
+        from task_module import task_manager as tm
         task = await asyncio.to_thread(tm.get_task_by_id, task_id)
         
         if not task:
             await cl.Message(content=f"❌ Không tìm thấy task #{task_id}").send()
             return
         
-        # Tạo CustomElement với TaskGrid (chỉ hiển thị 1 task)
-        grid_html = f"""
-        <link rel="stylesheet" href="/public/elements/TaskGrid.css">
-        <script src="/public/elements/TaskGrid.jsx" type="text/babel"></script>
-        <div id="task-grid-root" data-tasks='[{json.dumps(task)}]'></div>
-        """
+        # Convert datetime objects to strings
+        def convert_datetime_to_str(obj):
+            if isinstance(obj, dict):
+                return {k: convert_datetime_to_str(v) for k, v in obj.items()}
+            elif isinstance(obj, list):
+                return [convert_datetime_to_str(item) for item in obj]
+            elif isinstance(obj, datetime):
+                return obj.strftime('%d/%m/%Y %H:%M')
+            else:
+                return obj
         
-        element = CustomElement(
-            name="TaskEditPopup",
-            content=grid_html,
-            display="inline"
-        )
+        task_clean = convert_datetime_to_str(task)
         
         await cl.Message(
             content=f"✏️ **Chỉnh sửa: {task.get('title', 'Task')}**",
-            elements=[element]
+            elements=[
+                cl.CustomElement(
+                    name="TaskGrid",
+                    props={
+                        "title": f"✏️ Chỉnh sửa công việc #{task_id}",
+                        "tasks": [task_clean],
+                        "stats": {},
+                        "currentUserEmail": user_email
+                    }
+                )
+            ]
         ).send()
         
     except Exception as e:

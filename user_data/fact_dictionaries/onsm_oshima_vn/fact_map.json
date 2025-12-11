@@ -174,5 +174,17 @@
   "ảnh máy cắt": {
     "key": "cong_viec",
     "label": "Công Việc"
+  },
+  "ảnh cccd của tôi 1": {
+    "key": "ho_so_ca_nhan",
+    "label": "Hồ Sơ Cá Nhân"
+  },
+  "ảnh cccd của tôi 2": {
+    "key": "ho_so_ca_nhan",
+    "label": "Hồ Sơ Cá Nhân"
+  },
+  "việc sửa menu": {
+    "key": "cong_viec",
+    "label": "Công Việc"
   }
 }

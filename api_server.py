@@ -77,6 +77,7 @@ from langchain.chains.combine_documents import create_stuff_documents_chain
 from langchain.agents import AgentExecutor
 
 # Other imports
+import time
 import pandas as pd
 import docx
 import pypdf
@@ -93,7 +94,16 @@ from postgres_utils import get_postgres_connection_string, init_connection_pool,
 import note_manager
 import file_manager
 import reminder_manager as rm
-import task_manager as tm
+from task_module import task_manager as tm  # Task management from task_module
+
+# Firebase imports for push notifications
+try:
+    import firebase_admin
+    from firebase_admin import credentials, messaging
+    FIREBASE_AVAILABLE = True
+except ImportError:
+    FIREBASE_AVAILABLE = False
+    print("⚠️ Firebase not available, push notifications will be disabled")
 
 # Helper function (copied from core_logic to avoid dependency)
 def decode_utf8_safe(data):
@@ -200,6 +210,23 @@ class ChatResponse(BaseModel):
     response: str = Field(..., description="AI response")
     session_id: str = Field(..., description="Session ID")
     intermediate_steps: Optional[List[Dict]] = Field(default=None, description="Tool execution steps")
+
+class NoteCreateRequest(BaseModel):
+    """Request body for /api/notes/create endpoint"""
+    content: str = Field(..., description="Nội dung ghi chú", min_length=1)
+    user_email: str = Field(..., description="Email người tạo ghi chú")
+    is_shared: bool = Field(default=False, description="Ghi chú dùng chung (true) hay riêng (false)")
+    auto_classify: bool = Field(default=True, description="Tự động phân loại ghi chú (mặc định: true)")
+    fact_key: Optional[str] = Field(default=None, description="Khóa phân loại thủ công (nếu không dùng auto_classify)")
+    fact_label: Optional[str] = Field(default=None, description="Nhãn phân loại thủ công (nếu không dùng auto_classify)")
+
+class NoteCreateResponse(BaseModel):
+    """Response for note creation"""
+    success: bool = Field(..., description="Trạng thái tạo ghi chú")
+    note_id: Optional[str] = Field(default=None, description="ID ghi chú vừa tạo")
+    fact_key: str = Field(..., description="Khóa phân loại")
+    fact_label: str = Field(..., description="Nhãn phân loại")
+    message: str = Field(..., description="Thông báo kết quả")
 
 # =========================================================
 # SESSION MANAGEMENT
@@ -800,8 +827,6 @@ async def get_user_sessions(user_email: str):
 async def create_task_with_users(request: dict):
     """Create task and assign to multiple users"""
     try:
-        import task_manager as tm
-        
         title = request.get("title", "")
         due_date = request.get("due_date", "")
         description = request.get("description", "")
@@ -845,6 +870,79 @@ async def create_task_with_users(request: dict):
         
         if task_id:
             assigned_list = assigned_emails.split(',') if assigned_emails else []
+            
+            # Gửi thông báo REALTIME lên UI cho người tạo task
+            try:
+                # Lấy danh sách tên người được assign
+                assigned_names = []
+                for email in assigned_list:
+                    user_info = tm.get_user_by_email(email.strip())
+                    if user_info:
+                        name = user_info.get('full_name') or user_info.get('username') or email
+                        assigned_names.append(f"**{name}**")
+                    else:
+                        assigned_names.append(f"**{email}**")
+                
+                # Tạo message content
+                if len(assigned_list) > 1:
+                    names_str = ", ".join(assigned_names[:3])
+                    if len(assigned_names) > 3:
+                        names_str += f" và {len(assigned_names) - 3} người khác"
+                    message_text = f"✅ **Đã tạo task #{task_id}** và giao cho **{len(assigned_list)} người**: {names_str}\n\n📋 **{title}**"
+                else:
+                    message_text = f"✅ **Đã tạo task #{task_id}** và giao cho {assigned_names[0]}\n\n📋 **{title}**"
+                
+                # Gửi message qua session queue (nếu user đang online)
+                msg_data = {
+                    "author": "System",
+                    "content": message_text,
+                    "target_user_id": created_by.lower()
+                }
+                
+                # Import ACTIVE_SESSION_QUEUES từ app.py
+                import sys
+                import os
+                sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+                
+                # Try to get ACTIVE_SESSION_QUEUES from app
+                try:
+                    from app import ACTIVE_SESSION_QUEUES
+                    user_key = created_by.lower()
+                    queues_for_user = ACTIVE_SESSION_QUEUES.get(user_key, [])
+                    
+                    if queues_for_user:
+                        # User đang online, gửi trực tiếp
+                        for session_queue in queues_for_user:
+                            try:
+                                session_queue.put_nowait(msg_data)
+                            except Exception as e:
+                                logger.error(f"[API] Error pushing to session queue: {e}")
+                        logger.info(f"[API] Sent task creation message to {len(queues_for_user)} active sessions of {created_by}")
+                    else:
+                        # User offline, lưu vào pending_messages
+                        from postgres_utils import get_connection
+                        import json
+                        
+                        message_payload = json.dumps({
+                            "type": "task_created",
+                            "text": message_text,
+                            "task_id": task_id
+                        })
+                        
+                        with get_connection() as conn:
+                            with conn.cursor() as cursor:
+                                cursor.execute(
+                                    "INSERT INTO pending_messages (user_email, payload) VALUES (%s, %s)",
+                                    (created_by, message_payload)
+                                )
+                                conn.commit()
+                        logger.info(f"[API] User offline, saved pending message to PostgreSQL")
+                except ImportError:
+                    logger.warning("[API] Could not import ACTIVE_SESSION_QUEUES, message not sent")
+                    
+            except Exception as e:
+                logger.error(f"[API] Error sending task creation message: {e}")
+            
             return {
                 "success": True,
                 "message": f"✅ Đã tạo task và giao cho {len(assigned_list)} người",
@@ -863,10 +961,14 @@ async def create_task_with_users(request: dict):
 async def filter_user_tasks(request: dict):
     """Filter tasks by selected users"""
     try:
-        import task_manager as tm
-        
+        # Support both single and multiple selection
         selected_emails = request.get("selected_emails", [])
+        selected_email = request.get("selected_email", "")
         current_user_email = request.get("current_user_email", "")
+        
+        # If single email provided, convert to list
+        if selected_email and not selected_emails:
+            selected_emails = [selected_email]
         
         if not selected_emails:
             return {"success": False, "message": "Chưa chọn user nào", "tasks": []}
@@ -912,7 +1014,6 @@ async def filter_user_tasks(request: dict):
 async def complete_task_api(request: dict):
     """Mark task as completed"""
     try:
-        import task_manager as tm
         task_id = request.get("task_id")
         user_email = request.get("user_email", "")
         
@@ -933,7 +1034,6 @@ async def complete_task_api(request: dict):
 async def delete_task_api(request: dict):
     """Delete a task"""
     try:
-        import task_manager as tm
         task_id = request.get("task_id")
         user_email = request.get("user_email", "")
         
@@ -954,11 +1054,13 @@ async def delete_task_api(request: dict):
 async def edit_task_api(request: dict):
     """Edit/update a task"""
     try:
-        import task_manager as tm
         from datetime import datetime
         
         task_id = request.get("task_id")
         user_email = request.get("user_email", "")
+        
+        logger.info(f"📝 [Edit Task] task_id={task_id}, user_email={user_email}")
+        logger.info(f"📝 [Edit Task] recurrence_rule={request.get('recurrence_rule')}")
         
         if not task_id:
             return {"success": False, "message": "Thiếu task_id"}
@@ -979,6 +1081,9 @@ async def edit_task_api(request: dict):
         tags = request.get("tags", "")
         tags_list = [t.strip() for t in tags.split(',')] if tags else []
         
+        # Parse recurrence_rule
+        recurrence_rule = request.get("recurrence_rule")
+        
         result = tm.update_task(
             task_id=task_id,
             user_email=user_email,
@@ -987,7 +1092,8 @@ async def edit_task_api(request: dict):
             due_date=due_date_obj,
             priority=request.get("priority"),
             tags=tags_list,
-            status=request.get("status")
+            status=request.get("status"),
+            recurrence_rule=recurrence_rule
         )
         
         if result:
@@ -1004,25 +1110,28 @@ async def edit_task_api(request: dict):
 async def acknowledge_task_api(request: dict):
     """Acknowledge/accept a task assignment"""
     try:
-        import task_manager as tm
-        
         task_id = request.get("task_id")
         user_email = request.get("user_email", "")
         
         if not task_id:
             return {"success": False, "message": "Thiếu task_id"}
         
-        # Update task status to 'pending' (accepted)
-        result = tm.update_task(
+        if not user_email:
+            return {"success": False, "message": "Thiếu user_email"}
+        
+        # Sử dụng acknowledge_task() thay vì update_task()
+        # Hàm này sẽ:
+        # 1. Cập nhật task_acknowledgments table
+        # 2. Chuyển task status từ 'pending_acceptance' -> 'in_progress'
+        result = tm.acknowledge_task(
             task_id=task_id,
-            user_email=user_email,
-            status="pending"
+            user_email=user_email
         )
         
         if result:
-            return {"success": True, "message": "Đã chấp nhận task"}
+            return {"success": True, "message": "Đã xác nhận nhận task"}
         else:
-            return {"success": False, "message": "Không thể chấp nhận task"}
+            return {"success": False, "message": "Không thể xác nhận task"}
     except Exception as e:
         logger.error(f"Error acknowledging task: {e}")
         return {"success": False, "message": str(e)}
@@ -1032,7 +1141,6 @@ async def acknowledge_task_api(request: dict):
 async def get_users_api():
     """Get all users for selection"""
     try:
-        import task_manager as tm
         users = tm.get_all_users()
         
         # Convert to simple format
@@ -1054,35 +1162,499 @@ async def get_users_api():
 async def get_task_acknowledgments(task_id: int):
     """Get acknowledgment status for a task"""
     try:
-        from postgres_utils import get_connection, release_connection
+        # Use asyncio.to_thread to call sync task_manager functions
+        acknowledgments = await asyncio.to_thread(tm.get_acknowledgment_status, task_id)
+        task = await asyncio.to_thread(tm.get_task_by_id, task_id)
         
-        # Get task details
-        conn = get_connection()
-        cursor = conn.cursor()
-        
-        cursor.execute("""
-            SELECT status, assigned_to, assigned_by 
-            FROM tasks 
-            WHERE id = %s
-        """, (task_id,))
-        
-        result = cursor.fetchone()
-        cursor.close()
-        release_connection(conn)
-        
-        if result:
-            status, assigned_to, assigned_by = result
+        if task:
             return {
                 "success": True,
-                "acknowledged": status != "pending_acceptance",
-                "status": status
+                "acknowledged": task.get("status") != "pending_acceptance",
+                "status": task.get("status"),
+                "acknowledgments": acknowledgments  # List of {user_email, acknowledged, acknowledged_at}
             }
         else:
             return {"success": False, "message": "Task không tồn tại"}
             
     except Exception as e:
         logger.error(f"Error getting acknowledgments: {e}")
+        import traceback
+        traceback.print_exc()
         return {"success": False, "message": str(e)}
+
+
+# =========================================================
+# NOTE MANAGEMENT API
+# =========================================================
+
+@app.post("/api/notes/create", response_model=NoteCreateResponse)
+async def create_note_api(request: NoteCreateRequest):
+    """
+    API endpoint để nhận ghi chú từ bên ngoài
+    
+    Flow:
+    1. Nhận nội dung ghi chú + thông tin user
+    2. Tự động phân loại ghi chú (nếu auto_classify=True)
+    3. Lưu vào vectorstore với metadata phân loại
+    4. Trả về kết quả (ID, fact_key, fact_label)
+    
+    Example request:
+    {
+        "content": "Nhớ mua sữa tươi cho bé",
+        "user_email": "user@example.com",
+        "is_shared": false,
+        "auto_classify": true
+    }
+    """
+    try:
+        logger.info(f"[API] 📝 Nhận ghi chú từ: {request.user_email}")
+        
+        # Initialize vectorstore if needed
+        vectorstore = await initialize_vectorstore()
+        
+        # Determine fact_key and fact_label
+        fact_key = "general"
+        fact_label = "General"
+        
+        if request.auto_classify:
+            # Tự động phân loại bằng LLM
+            try:
+                # Load fact_map của user (nếu không shared)
+                fact_map = {}
+                if not request.is_shared:
+                    from data_layer_postgres import load_fact_map
+                    fact_map = load_fact_map(request.user_email)
+                
+                # Gọi classify function từ core_logic
+                import sys
+                import importlib
+                
+                # Import call_llm_to_classify từ core_logic
+                if 'core_logic' in sys.modules:
+                    core_logic = sys.modules['core_logic']
+                else:
+                    import core_logic
+                
+                # Gọi async function
+                fact_key, fact_label, _ = await core_logic.call_llm_to_classify(
+                    llm=llm_logic,
+                    question=request.content,
+                    fact_map=fact_map
+                )
+                
+                logger.info(f"[API] 🏷️ Phân loại tự động: {fact_key} ({fact_label})")
+                
+                # Lưu vào fact_map
+                if not request.is_shared:
+                    from data_layer_postgres import save_fact_map
+                    fact_map[fact_key] = {
+                        "key": fact_key,
+                        "label": fact_label
+                    }
+                    save_fact_map(request.user_email, fact_map)
+                    
+            except Exception as e:
+                logger.warning(f"[API] ⚠️ Không thể phân loại tự động: {e}, dùng 'general'")
+                fact_key = "general"
+                fact_label = "General"
+        else:
+            # Dùng fact_key/fact_label thủ công
+            if request.fact_key:
+                fact_key = request.fact_key
+            if request.fact_label:
+                fact_label = request.fact_label
+        
+        # Lưu ghi chú vào vectorstore
+        note_id = note_manager.save_note(
+            vectorstore=vectorstore,
+            content=request.content,
+            user_id=request.user_email,
+            fact_key=fact_key,
+            fact_label=fact_label,
+            is_shared=request.is_shared
+        )
+        
+        if note_id:
+            logger.info(f"[API] ✅ Đã lưu ghi chú: {note_id}")
+            return NoteCreateResponse(
+                success=True,
+                note_id=note_id,
+                fact_key=fact_key,
+                fact_label=fact_label,
+                message=f"✅ Đã lưu ghi chú thành công vào '{fact_label}'"
+            )
+        else:
+            return NoteCreateResponse(
+                success=False,
+                note_id=None,
+                fact_key=fact_key,
+                fact_label=fact_label,
+                message="❌ Không thể lưu ghi chú"
+            )
+            
+    except Exception as e:
+        logger.error(f"[API] ❌ Lỗi tạo ghi chú: {e}")
+        import traceback
+        traceback.print_exc()
+        return NoteCreateResponse(
+            success=False,
+            note_id=None,
+            fact_key="general",
+            fact_label="General",
+            message=f"❌ Lỗi: {str(e)}"
+        )
+
+
+# =========================================================
+# MESSAGING & NOTIFICATIONS
+# =========================================================
+
+@app.post("/api/register-fcm-token")
+async def register_fcm_token(request: dict):
+    """
+    Đăng ký FCM token cho user để nhận push notification.
+    Frontend (mobile/web) gọi API này sau khi lấy được FCM token từ Firebase.
+    
+    Request body:
+        user_email: Email của user
+        fcm_token: FCM token từ Firebase
+        device_info: (optional) Thông tin thiết bị
+    """
+    try:
+        import sqlite3
+        
+        user_email = request.get("user_email", "").strip().lower()
+        fcm_token = request.get("fcm_token", "").strip()
+        device_info = request.get("device_info", "")
+        
+        if not user_email:
+            return {"success": False, "message": "Thiếu user_email"}
+        
+        if not fcm_token:
+            return {"success": False, "message": "Thiếu fcm_token"}
+        
+        db_path = "user_data/users.sqlite"
+        conn = sqlite3.connect(db_path)
+        cursor = conn.cursor()
+        
+        # Create table if not exists
+        cursor.execute("""
+            CREATE TABLE IF NOT EXISTS fcm_tokens (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                user_email TEXT NOT NULL,
+                fcm_token TEXT NOT NULL,
+                device_info TEXT,
+                created_at DATETIME DEFAULT CURRENT_TIMESTAMP,
+                updated_at DATETIME DEFAULT CURRENT_TIMESTAMP,
+                UNIQUE(user_email, fcm_token)
+            )
+        """)
+        
+        # Insert or update token
+        cursor.execute("""
+            INSERT INTO fcm_tokens (user_email, fcm_token, device_info, updated_at)
+            VALUES (?, ?, ?, CURRENT_TIMESTAMP)
+            ON CONFLICT(user_email, fcm_token) 
+            DO UPDATE SET updated_at = CURRENT_TIMESTAMP, device_info = ?
+        """, (user_email, fcm_token, device_info, device_info))
+        
+        conn.commit()
+        conn.close()
+        
+        logger.info(f"✅ [FCM] Registered token for {user_email}: {fcm_token[:20]}...")
+        return {"success": True, "message": "Đã đăng ký FCM token thành công"}
+        
+    except Exception as e:
+        logger.error(f"Error registering FCM token: {e}")
+        return {"success": False, "message": str(e)}
+
+
+@app.post("/api/unregister-fcm-token")
+async def unregister_fcm_token(request: dict):
+    """
+    Hủy đăng ký FCM token (khi user logout hoặc token hết hạn).
+    """
+    try:
+        import sqlite3
+        
+        user_email = request.get("user_email", "").strip().lower()
+        fcm_token = request.get("fcm_token", "").strip()
+        
+        if not fcm_token:
+            return {"success": False, "message": "Thiếu fcm_token"}
+        
+        db_path = "user_data/users.sqlite"
+        conn = sqlite3.connect(db_path)
+        cursor = conn.cursor()
+        
+        if user_email:
+            cursor.execute(
+                "DELETE FROM fcm_tokens WHERE user_email = ? AND fcm_token = ?",
+                (user_email, fcm_token)
+            )
+        else:
+            cursor.execute(
+                "DELETE FROM fcm_tokens WHERE fcm_token = ?",
+                (fcm_token,)
+            )
+        
+        deleted = cursor.rowcount
+        conn.commit()
+        conn.close()
+        
+        logger.info(f"🗑️ [FCM] Unregistered {deleted} token(s)")
+        return {"success": True, "message": f"Đã xóa {deleted} FCM token"}
+        
+    except Exception as e:
+        logger.error(f"Error unregistering FCM token: {e}")
+        return {"success": False, "message": str(e)}
+
+
+@app.post("/api/test-push-notification")
+async def test_push_notification(request: dict):
+    """
+    Test gửi push notification cho user (chỉ dùng để debug).
+    """
+    try:
+        if not FIREBASE_AVAILABLE:
+            return {"success": False, "message": "Firebase không khả dụng"}
+        
+        import sqlite3
+        
+        user_email = request.get("user_email", "").strip().lower()
+        title = request.get("title", "🔔 Test Notification")
+        body = request.get("body", "Đây là thông báo test từ AI Assistant")
+        
+        if not user_email:
+            return {"success": False, "message": "Thiếu user_email"}
+        
+        # Get FCM tokens for user
+        db_path = "user_data/users.sqlite"
+        conn = sqlite3.connect(db_path)
+        cursor = conn.cursor()
+        cursor.execute("SELECT fcm_token FROM fcm_tokens WHERE user_email = ?", (user_email,))
+        tokens = [row[0] for row in cursor.fetchall()]
+        conn.close()
+        
+        if not tokens:
+            return {"success": False, "message": f"User {user_email} chưa đăng ký FCM token"}
+        
+        # Send notification
+        message = messaging.MulticastMessage(
+            notification=messaging.Notification(
+                title=title,
+                body=body
+            ),
+            data={
+                "type": "test",
+                "timestamp": str(int(time.time()))
+            },
+            tokens=tokens
+        )
+        
+        response = messaging.send_multicast(message)
+        
+        result = {
+            "success": True,
+            "message": f"Đã gửi notification",
+            "success_count": response.success_count,
+            "failure_count": response.failure_count,
+            "total_tokens": len(tokens)
+        }
+        
+        logger.info(f"🔔 [FCM Test] Sent to {user_email}: {response.success_count}/{len(tokens)} success")
+        return result
+        
+    except Exception as e:
+        logger.error(f"Error sending test notification: {e}")
+        return {"success": False, "message": str(e)}
+
+
+@app.post("/api/get-pending-message")
+async def get_pending_message(request: dict):
+    """Get pending messages for a user (polled by Chainlit UI)"""
+    try:
+        import sqlite3
+        import json
+        
+        user_email = request.get("user_email", "")
+        if not user_email:
+            return {"success": False, "message": None}
+        
+        db_path = "user_data/chainlit.db"
+        conn = sqlite3.connect(db_path)
+        cursor = conn.cursor()
+        
+        # Get oldest unsent message
+        cursor.execute("""
+            SELECT id, payload FROM pending_messages 
+            WHERE user_email = ? AND sent = 0 
+            ORDER BY created_at ASC 
+            LIMIT 1
+        """, (user_email,))
+        
+        row = cursor.fetchone()
+        
+        if row:
+            message_id, payload_str = row
+            payload = json.loads(payload_str)
+            
+            # Mark as sent
+            cursor.execute("""
+                UPDATE pending_messages 
+                SET sent = 1, sent_at = CURRENT_TIMESTAMP 
+                WHERE id = ?
+            """, (message_id,))
+            conn.commit()
+            
+            conn.close()
+            logger.info(f"[API] Delivered pending message {message_id} to {user_email}")
+            
+            return {
+                "success": True,
+                "message": payload
+            }
+        else:
+            conn.close()
+            return {"success": False, "message": None}
+            
+    except Exception as e:
+        logger.error(f"[API] Error getting pending message: {e}")
+        return {"success": False, "message": None}
+
+
+# =========================================================
+# TASK ASSIGNMENT NOTIFICATION
+# =========================================================
+
+def send_assignment_notification(
+    task_id: int,
+    task_title: str,
+    task_description: str,
+    assigned_emails: Union[str, List[str]],
+    assigned_by_email: str
+):
+    """
+    Gửi thông báo cho các users được assign task
+    - Gửi realtime message vào session queue nếu user online
+    - Lưu vào pending_messages nếu offline
+    - Gửi FCM notification (nếu có)
+    
+    Args:
+        task_id: ID của task
+        task_title: Tiêu đề task
+        task_description: Mô tả task
+        assigned_emails: Email hoặc list emails của users được assign
+        assigned_by_email: Email của người assign task
+    """
+    try:
+        # Normalize assigned_emails to list
+        if isinstance(assigned_emails, str):
+            emails_list = [email.strip() for email in assigned_emails.split(',')]
+        else:
+            emails_list = assigned_emails
+        
+        # Get assigner info
+        assigner_info = tm.get_user_by_email(assigned_by_email)
+        assigner_name = assigner_info.get('full_name') or assigner_info.get('username') or assigned_by_email if assigner_info else assigned_by_email
+        
+        # Send notification to each assigned user
+        for email in emails_list:
+            try:
+                user_key = email.lower()
+                
+                # Create notification message
+                message_text = f"📋 **Công việc mới được giao**\n\n**{task_title}**\n\n👤 Người giao: {assigner_name}\n\n⚠️ **Vui lòng xác nhận nhận task!**"
+                
+                msg_data = {
+                    "author": "System",
+                    "content": message_text,
+                    "target_user_id": user_key,
+                    "metadata": {
+                        "type": "task_assignment",
+                        "task_id": task_id,
+                        "requires_acknowledgment": True
+                    }
+                }
+                
+                # Try to send to active sessions
+                try:
+                    from app import ACTIVE_SESSION_QUEUES
+                    queues_for_user = ACTIVE_SESSION_QUEUES.get(user_key, [])
+                    
+                    if queues_for_user:
+                        # User online - send to all active sessions
+                        for session_queue in queues_for_user:
+                            try:
+                                session_queue.put_nowait(msg_data)
+                            except Exception as e:
+                                logger.error(f"[Assignment] Error pushing to session queue: {e}")
+                        logger.info(f"[Assignment] ✅ Sent to {len(queues_for_user)} active sessions of {email}")
+                    else:
+                        # User offline - save to pending_messages
+                        raise ImportError("User offline")
+                        
+                except (ImportError, Exception) as e:
+                    # User offline or error - save to pending_messages (PostgreSQL)
+                    from postgres_utils import get_connection
+                    import json
+                    
+                    message_payload = json.dumps({
+                        "type": "task_assignment",
+                        "text": message_text,
+                        "task_id": task_id,
+                        "requires_acknowledgment": True
+                    })
+                    
+                    with get_connection() as conn:
+                        with conn.cursor() as cursor:
+                            cursor.execute(
+                                "INSERT INTO pending_messages (user_email, payload) VALUES (%s, %s)",
+                                (user_key, message_payload)
+                            )
+                            conn.commit()
+                    logger.info(f"[Assignment] 💾 User {email} offline, saved to pending_messages (PostgreSQL)")
+                
+            except Exception as e:
+                logger.error(f"[Assignment] Error notifying {email}: {e}")
+        
+        # Send FCM notification (optional, if available)
+        if FIREBASE_AVAILABLE:
+            try:
+                from postgres_utils import get_connection
+                
+                # Get FCM tokens for assigned users (from PostgreSQL)
+                with get_connection() as conn:
+                    with conn.cursor() as cursor:
+                        placeholders = ','.join(['%s'] * len(emails_list))
+                        query = f"SELECT fcm_token FROM fcm_tokens WHERE user_email IN ({placeholders})"
+                        cursor.execute(query, emails_list)
+                        tokens = [row[0] for row in cursor.fetchall()]
+                
+                if tokens:
+                    message = messaging.MulticastMessage(
+                        notification=messaging.Notification(
+                            title=f"📋 Công việc mới từ {assigner_name}",
+                            body=f"{task_title[:80]}..."
+                        ),
+                        data={
+                            "type": "task_assignment",
+                            "task_id": str(task_id),
+                            "title": task_title,
+                            "requires_acknowledgment": "true"
+                        },
+                        tokens=tokens
+                    )
+                    
+                    response = messaging.send_multicast(message)
+                    logger.info(f"[Assignment] 🔥 FCM sent: {response.success_count}/{len(tokens)} success")
+            except Exception as e:
+                logger.warning(f"[Assignment] FCM error (non-critical): {e}")
+                
+    except Exception as e:
+        logger.error(f"[Assignment] ⚠️ Error sending notification: {e}")
+        import traceback
+        traceback.print_exc()
 
 
 # =========================================================
@@ -1099,8 +1671,8 @@ if __name__ == "__main__":
     print("📚 Docs: http://localhost:8000/docs")
     print("=" * 60)
     
-    # Đọc port từ environment variable, mặc định 8001
-    api_port = int(os.getenv("API_SERVER_PORT", "8001"))
+    # Đọc port từ environment variable, mặc định 9001
+    api_port = int(os.getenv("API_SERVER_PORT", "9001"))
     
     uvicorn.run(
         "api_server:app",

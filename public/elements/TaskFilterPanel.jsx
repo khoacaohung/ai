@@ -1,3 +1,4 @@
+// Version: 2.0 - Fixed API URL
 // TaskFilterPanel.jsx - User Selection + Filters for TaskGrid
 export default function TaskFilterPanel() {
   const data = props || {};
@@ -7,6 +8,9 @@ export default function TaskFilterPanel() {
   const onFilterChange = data.onFilterChange || (() => {});
   const context = data.context || "filter"; // "task" = creating task, "filter" = viewing tasks
   const pendingTask = data.pendingTask || null; // Pending task info for creation
+  
+  // API Base URL - use prop or fallback to relative path (for nginx proxy)
+  const apiBaseUrl = data.apiBaseUrl || '';
   
   // State
   const [selectedUsers, setSelectedUsers] = React.useState(preselectedUsers);
@@ -29,8 +33,8 @@ export default function TaskFilterPanel() {
     }
 
     try {
-      // Gọi trực tiếp đến API server
-      const response = await fetch('http://127.0.0.1:8001/api/filter-user-tasks', {
+      // Gọi API server (sử dụng apiBaseUrl từ props hoặc NGINX proxy)
+      const response = await fetch(`${apiBaseUrl}/api/filter-user-tasks`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
@@ -107,61 +111,53 @@ export default function TaskFilterPanel() {
     console.log('[TaskFilterPanel] Confirming selection:', selectedEmails);
     console.log('[TaskFilterPanel] Pending task:', pendingTask);
     
-    // Nếu có pendingTask - gọi API để tạo task trực tiếp
+    // Nếu có pendingTask - gọi API để tạo task (giống TaskGrid)
     if (pendingTask && pendingTask.title) {
       setIsSubmitting(true);
       setSubmitResult(null);
       
+      const requestBody = {
+        title: pendingTask.title,
+        due_date: pendingTask.due_date || '',
+        description: pendingTask.description || '',
+        priority: pendingTask.priority || 'medium',
+        tags: pendingTask.tags || '',
+        assigned_emails: selectedEmails,
+        created_by: currentUserEmail
+      };
+      
+      // Use apiBaseUrl from props or relative path for Nginx proxy
+      const apiUrl = `${apiBaseUrl}/api/create-task-with-users`;
+      console.log('[TaskFilterPanel] Calling API:', apiUrl);
+      console.log('[TaskFilterPanel] Request body:', JSON.stringify(requestBody));
+      
       try {
-        // Gọi trực tiếp đến API server
-        console.log('[TaskFilterPanel] Calling API: http://127.0.0.1:8001/api/create-task-with-users');
-        
-        const response = await fetch('http://127.0.0.1:8001/api/create-task-with-users', {
+        const response = await fetch(apiUrl, {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({
-            title: pendingTask.title,
-            due_date: pendingTask.due_date || '',
-            description: pendingTask.description || '',
-            priority: pendingTask.priority || 'medium',
-            tags: pendingTask.tags || '',
-            assigned_emails: selectedEmails,
-            created_by: currentUserEmail
-          })
+          body: JSON.stringify(requestBody)
         });
         
-        // Check if response is ok before parsing JSON
+        console.log('[TaskFilterPanel] Response status:', response.status);
+        
         if (!response.ok) {
           const errorText = await response.text();
           console.error('[TaskFilterPanel] API error:', response.status, errorText);
-          setSubmitResult({ success: false, message: `❌ Lỗi server (${response.status}): ${errorText.substring(0, 100)}` });
+          setSubmitResult({ success: false, message: `❌ Lỗi server (${response.status})` });
           return;
         }
         
         const result = await response.json();
-        console.log('[TaskFilterPanel] Create task result:', result);
+        console.log('[TaskFilterPanel] API result:', result);
         
         if (result.success) {
-          setSubmitResult({ success: true, message: result.message });
-          // Dispatch event để app.py có thể cập nhật UI nếu cần
-          window.dispatchEvent(new CustomEvent('taskCreated', { 
-            detail: { 
-              taskId: result.task_id, 
-              title: pendingTask.title,
-              assignedTo: selectedEmails
-            } 
-          }));
+          setSubmitResult({ success: true, message: result.message || '✅ Đã tạo task thành công!' });
         } else {
-          setSubmitResult({ success: false, message: result.message || 'Lỗi không xác định' });
+          setSubmitResult({ success: false, message: result.message || '❌ Lỗi không xác định' });
         }
       } catch (err) {
-        console.error('[TaskFilterPanel] Error creating task:', err);
-        // More detailed error message
-        let errorMsg = err.message;
-        if (err.message === 'Failed to fetch') {
-          errorMsg = 'Không thể kết nối đến API server. Kiểm tra xem API server có đang chạy không.';
-        }
-        setSubmitResult({ success: false, message: `❌ Lỗi: ${errorMsg}` });
+        console.error('[TaskFilterPanel] Fetch error:', err);
+        setSubmitResult({ success: false, message: `❌ Lỗi kết nối: ${err.message}` });
       } finally {
         setIsSubmitting(false);
       }

@@ -1,10 +1,104 @@
 """
 Reminder Manager Module
-Quản lý reminders/scheduled jobs
+Quản lý reminders/scheduled jobs, escalations tracking
 """
 import re
 from typing import List, Dict, Tuple, Union, Any, Optional
 import unidecode
+
+
+# =========================================================
+# ESCALATION TRACKING STATE
+# =========================================================
+# Theo dõi các "escalating reminders" đang chạy theo từng session
+ACTIVE_ESCALATIONS: Dict[str, Dict[str, Any]] = {}  # { user_id: { "repeat_job_id": str, "acked": bool } }
+
+
+# =========================================================
+# ESCALATION MANAGEMENT API
+# =========================================================
+
+def get_escalation_status(user_id: str) -> Optional[Dict[str, Any]]:
+    """
+    Lấy trạng thái escalation của user.
+    
+    Args:
+        user_id: User ID hoặc session ID
+        
+    Returns:
+        Dict chứa {"repeat_job_id": str, "acked": bool} hoặc None nếu không có
+    """
+    return ACTIVE_ESCALATIONS.get(user_id)
+
+
+def is_escalation_acked(user_id: str) -> bool:
+    """
+    Kiểm tra xem escalation đã được acknowledge chưa.
+    
+    Args:
+        user_id: User ID hoặc session ID
+        
+    Returns:
+        True nếu đã ack hoặc không có escalation, False nếu đang active
+    """
+    status = ACTIVE_ESCALATIONS.get(user_id)
+    if not status:
+        return True  # Không có escalation = coi như đã ack
+    return status.get("acked", False)
+
+
+def set_escalation_acked(user_id: str, acked: bool = True):
+    """
+    Đánh dấu escalation là đã acknowledge.
+    
+    Args:
+        user_id: User ID hoặc session ID
+        acked: True để mark as acked, False để reset
+    """
+    if user_id in ACTIVE_ESCALATIONS:
+        ACTIVE_ESCALATIONS[user_id]["acked"] = acked
+        print(f"{'✅' if acked else '🔄'} [Escalation] {user_id} acked={acked}")
+
+
+def register_escalation(user_id: str, repeat_job_id: str):
+    """
+    Đăng ký một escalation mới.
+    
+    Args:
+        user_id: User ID hoặc session ID
+        repeat_job_id: ID của repeat job trong scheduler
+    """
+    ACTIVE_ESCALATIONS[user_id] = {
+        "repeat_job_id": repeat_job_id,
+        "acked": False
+    }
+    print(f"📌 [Escalation] Registered {user_id} → job {repeat_job_id}")
+
+
+def remove_escalation(user_id: str) -> Optional[Dict[str, Any]]:
+    """
+    Xóa escalation tracking của user.
+    
+    Args:
+        user_id: User ID hoặc session ID
+        
+    Returns:
+        Dict của escalation đã xóa, hoặc None nếu không có
+    """
+    removed = ACTIVE_ESCALATIONS.pop(user_id, None)
+    if removed:
+        print(f"🗑️ [Escalation] Removed {user_id}")
+    return removed
+
+
+def get_all_escalations() -> Dict[str, Dict[str, Any]]:
+    """
+    Lấy toàn bộ dict ACTIVE_ESCALATIONS (để tương thích với code cũ).
+    
+    Returns:
+        Dict chứa tất cả escalations
+    """
+    return ACTIVE_ESCALATIONS
 
 
 def find_reminders_by_text(scheduler: Any, text_query: str) -> List[dict]:
