@@ -1,0 +1,348 @@
+/* ========================================
+   DARK MODE CSS FOR ALL GRID COMPONENTS
+   ======================================== */
+
+/* Apply dark mode styles when body has data-theme="dark" */
+
+/* ========================================
+   TABLES - TaskGrid, UserGrid, etc.
+   ======================================== */
+
+body[data-theme="dark"] .tg-table,
+html.dark .tg-table {
+  background: #2d2d2d !important;
+  color: #e5e5e5 !important;
+}
+
+body[data-theme="dark"] .tg-table thead,
+html.dark .tg-table thead {
+  background: linear-gradient(135deg, #1a1a1a 0%, #2d2d2d 100%) !important;
+}
+
+body[data-theme="dark"] .tg-table th,
+html.dark .tg-table th {
+  color: #ffffff !important;
+  border-bottom-color: #404040 !important;
+}
+
+body[data-theme="dark"] .tg-table td,
+html.dark .tg-table td {
+  color: #e5e5e5 !important;
+  border-bottom-color: #3a3a3a !important;
+}
+
+body[data-theme="dark"] .tg-table tbody tr:hover,
+html.dark .tg-table tbody tr:hover {
+  background: linear-gradient(135deg, #3a3a3a 0%, #404040 100%) !important;
+}
+
+/* Generic table styling for all grids */
+body[data-theme="dark"] table,
+html.dark table {
+  background: #2d2d2d !important;
+  color: #e5e5e5 !important;
+}
+
+body[data-theme="dark"] thead,
+html.dark thead {
+  background: #1a1a1a !important;
+}
+
+body[data-theme="dark"] th,
+html.dark th {
+  color: #ffffff !important;
+  border-color: #404040 !important;
+}
+
+body[data-theme="dark"] td,
+html.dark td {
+  color: #e5e5e5 !important;
+  border-color: #3a3a3a !important;
+}
+
+body[data-theme="dark"] tbody tr:hover,
+html.dark tbody tr:hover {
+  background: #3a3a3a !important;
+}
+
+/* ========================================
+   FILTER PANELS & CONTAINERS
+   ======================================== */
+
+body[data-theme="dark"] .tg-filters,
+html.dark .tg-filters,
+body[data-theme="dark"] [style*="background: white"][style*="borderRadius"],
+html.dark [style*="background: white"][style*="borderRadius"] {
+  background: #2d2d2d !important;
+  border-color: #404040 !important;
+}
+
+/* ========================================
+   FORM ELEMENTS
+   ======================================== */
+
+body[data-theme="dark"] .tg-form-group,
+html.dark .tg-form-group {
+  background: rgba(45, 45, 45, 0.55) !important;
+  border-color: rgba(64, 64, 64, 0.35) !important;
+}
+
+body[data-theme="dark"] .tg-form-label,
+html.dark .tg-form-label {
+  color: #e5e5e5 !important;
+}
+
+body[data-theme="dark"] .tg-form-input,
+html.dark .tg-form-input,
+body[data-theme="dark"] .tg-form-select,
+html.dark .tg-form-select,
+body[data-theme="dark"] input[type="text"],
+html.dark input[type="text"],
+body[data-theme="dark"] input[type="date"],
+html.dark input[type="date"],
+body[data-theme="dark"] input[type="datetime-local"],
+html.dark input[type="datetime-local"],
+body[data-theme="dark"] textarea,
+html.dark textarea,
+body[data-theme="dark"] select,
+html.dark select {
+  background: #3a3a3a !important;
+  color: #ffffff !important;
+  border-color: #555555 !important;
+}
+
+body[data-theme="dark"] .tg-form-input::placeholder,
+html.dark .tg-form-input::placeholder,
+body[data-theme="dark"] input::placeholder,
+html.dark input::placeholder,
+body[data-theme="dark"] textarea::placeholder,
+html.dark textarea::placeholder {
+  color: #999999 !important;
+}
+
+body[data-theme="dark"] .tg-form-input:focus,
+html.dark .tg-form-input:focus,
+body[data-theme="dark"] input:focus,
+html.dark input:focus,
+body[data-theme="dark"] textarea:focus,
+html.dark textarea:focus,
+body[data-theme="dark"] select:focus,
+html.dark select:focus {
+  border-color: #3b82f6 !important;
+  outline: none !important;
+}
+
+/* ========================================
+   MODALS & OVERLAYS
+   ======================================== */
+
+body[data-theme="dark"] .tg-modal-overlay,
+html.dark .tg-modal-overlay {
+  background: rgba(0, 0, 0, 0.8) !important;
+}
+
+body[data-theme="dark"] .tg-modal,
+html.dark .tg-modal {
+  background: rgba(45, 45, 45, 0.95) !important;
+  border-color: #404040 !important;
+  backdrop-filter: blur(18px) !important;
+}
+
+body[data-theme="dark"] .tg-modal-title,
+html.dark .tg-modal-title {
+  color: #ffffff !important;
+  border-bottom-color: #404040 !important;
+}
+
+body[data-theme="dark"] .tg-modal-body,
+html.dark .tg-modal-body {
+  color: #e5e5e5 !important;
+}
+
+body[data-theme="dark"] .tg-modal-footer,
+html.dark .tg-modal-footer {
+  background: #1a1a1a !important;
+  border-top-color: #404040 !important;
+}
+
+/* ========================================
+   STAT CARDS
+   ======================================== */
+
+body[data-theme="dark"] .tg-stat-card,
+html.dark .tg-stat-card {
+  background: #2d2d2d !important;
+  box-shadow: 0 4px 12px rgba(0, 0, 0, 0.5) !important;
+}
+
+/* Stat labels and values already have white text, so they're fine */
+
+/* ========================================
+   BUTTONS & TABS
+   ======================================== */
+
+body[data-theme="dark"] .tg-tab-button,
+html.dark .tg-tab-button {
+  background: rgba(58, 58, 58, 0.6) !important;
+  color: #e5e5e5 !important;
+}
+
+body[data-theme="dark"] .tg-tab-button.active,
+html.dark .tg-tab-button.active {
+  background: rgba(59, 130, 246, 0.3) !important;
+  border-color: rgba(59, 130, 246, 0.6) !important;
+  color: #60a5fa !important;
+}
+
+/* Button styles remain the same (they already have good colors) */
+
+/* ========================================
+   TAGS & BADGES
+   ======================================== */
+
+body[data-theme="dark"] .tg-tag,
+html.dark .tg-tag {
+  background: #404040 !important;
+  color: #d1d5db !important;
+}
+
+/* Priority badges keep their colors (already have white text) */
+
+/* ========================================
+   USER SELECTION & CHECKBOXES
+   ======================================== */
+
+body[data-theme="dark"] .tg-user-select-container,
+html.dark .tg-user-select-container {
+  background: #2d2d2d !important;
+  border-color: #404040 !important;
+}
+
+body[data-theme="dark"] .tg-user-search,
+html.dark .tg-user-search {
+  background: #3a3a3a !important;
+  color: #ffffff !important;
+  border-color: #555555 !important;
+}
+
+body[data-theme="dark"] .tg-user-item,
+html.dark .tg-user-item {
+  color: #e5e5e5 !important;
+  border-bottom-color: #333 !important;
+  /* Added separate */
+}
+
+body[data-theme="dark"] .tg-user-item:hover,
+html.dark .tg-user-item:hover {
+  background: #3a3a3a !important;
+}
+
+body[data-theme="dark"] .tg-selected-user,
+html.dark .tg-selected-user {
+  background: #404040 !important;
+  color: #e5e5e5 !important;
+}
+
+/* ========================================
+   RECURRENCE FORM ELEMENTS
+   ======================================== */
+
+body[data-theme="dark"] .tg-recurrence-section,
+html.dark .tg-recurrence-section {
+  background: #2d2d2d !important;
+  border-color: #404040 !important;
+}
+
+body[data-theme="dark"] .tg-day-selector button,
+html.dark .tg-day-selector button {
+  background: #3a3a3a !important;
+  color: #e5e5e5 !important;
+  border-color: #555555 !important;
+}
+
+body[data-theme="dark"] .tg-day-selector button.selected,
+html.dark .tg-day-selector button.selected {
+  background: #3b82f6 !important;
+  color: #ffffff !important;
+}
+
+/* ========================================
+   ACKNOWLEDGMENT STATUS
+   ======================================== */
+
+body[data-theme="dark"] .tg-ack-status,
+html.dark .tg-ack-status {
+  color: #e5e5e5 !important;
+}
+
+body[data-theme="dark"] .tg-ack-list,
+html.dark .tg-ack-list {
+  background: #2d2d2d !important;
+  border-color: #404040 !important;
+}
+
+/* ========================================
+   LOADING OVERLAY
+   ======================================== */
+
+body[data-theme="dark"] .tg-loading-overlay,
+html.dark .tg-loading-overlay {
+  background: rgba(0, 0, 0, 0.8) !important;
+}
+
+body[data-theme="dark"] .tg-spinner,
+html.dark .tg-spinner {
+  border-color: #404040 !important;
+  border-top-color: #3b82f6 !important;
+}
+
+/* ========================================
+   GENERAL TEXT & LABELS
+   ======================================== */
+
+body[data-theme="dark"] h1,
+html.dark h1,
+body[data-theme="dark"] h2,
+html.dark h2,
+body[data-theme="dark"] h3,
+html.dark h3,
+body[data-theme="dark"] h4,
+html.dark h4,
+body[data-theme="dark"] h5,
+html.dark h5,
+body[data-theme="dark"] h6,
+html.dark h6,
+body[data-theme="dark"] label,
+html.dark label,
+body[data-theme="dark"] p,
+html.dark p,
+body[data-theme="dark"] span,
+html.dark span {
+  color: #e5e5e5 !important;
+}
+
+/* ========================================
+   SCROLLBARS (Webkit browsers)
+   ======================================== */
+
+body[data-theme="dark"] ::-webkit-scrollbar,
+html.dark ::-webkit-scrollbar {
+  width: 12px;
+  height: 12px;
+}
+
+body[data-theme="dark"] ::-webkit-scrollbar-track,
+html.dark ::-webkit-scrollbar-track {
+  background: #1a1a1a;
+}
+
+body[data-theme="dark"] ::-webkit-scrollbar-thumb,
+html.dark ::-webkit-scrollbar-thumb {
+  background: #404040;
+  border-radius: 6px;
+}
+
+body[data-theme="dark"] ::-webkit-scrollbar-thumb:hover,
+html.dark ::-webkit-scrollbar-thumb:hover {
+  background: #555555;
+}

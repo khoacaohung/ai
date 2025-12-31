@@ -240,7 +240,8 @@ async def ui_show_pending_acceptance_tasks(user_email: str):
                     "title": f"📋 Công việc đang chờ xác nhận ({pending_count})",
                     "tasks": tasks_data,
                     "stats": stats,
-                    "currentUserEmail": user_email
+                    "currentUserEmail": user_email,
+                    "apiBaseUrl": ""  # Empty string = relative path for nginx proxy
                 },
                 display="inline"
             )

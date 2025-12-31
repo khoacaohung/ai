@@ -1,0 +1,17 @@
+[Unit]
+Description=Task Recurrence Scheduler - Auto-create recurring tasks
+After=network.target postgresql.service
+
+[Service]
+Type=simple
+User=itcaohung
+WorkingDirectory=/home/itcaohung/AI NEW
+ExecStart=/usr/bin/python3 /home/itcaohung/AI\ NEW/task_recurrence_scheduler.py --daemon
+Restart=on-failure
+RestartSec=30
+StandardOutput=append:/var/log/task-recurrence-scheduler.log
+StandardError=append:/var/log/task-recurrence-scheduler.log
+Environment=PYTHONUNBUFFERED=1
+
+[Install]
+WantedBy=multi-user.target

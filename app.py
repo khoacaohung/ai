@@ -2339,9 +2339,9 @@ def _push_task_notification_impl(
     repeat_min: Optional[int] # <-- NHẬN THAM SỐ MỚI
 ):
     """
-    (SỬA LỖI V90) (SYNC) 
+    (SỬA LỖI V90 + PostgreSQL) (SYNC) 
     Hàm này được Scheduler gọi để push thông báo Task.
-    1. Kiểm tra CSDL xem task_id đã hoàn thành chưa.
+    1. Kiểm tra PostgreSQL xem task_id đã hoàn thành chưa.
     2. Nếu CHƯA:
        a. Push thông báo.
        b. Nếu có repeat_min, lên lịch GỌI LẠI CHÍNH HÀM NÀY 
@@ -2350,10 +2350,20 @@ def _push_task_notification_impl(
     """
     print(f"[TaskPush] Đang kiểm tra Task ID: {task_id} ({task_title})")
     
-    # 1. (MỚI) Kiểm tra CSDL
-    # (Hàm _get_task_status_db đã được thêm ở Bước 1)
-    is_completed = _get_task_status_db(task_id)
-    
+    # 1. (UPDATED) Kiểm tra PostgreSQL thay vì SQLite
+    try:
+        from task_module import task_manager as tm
+        task = tm.get_task_by_id(task_id)
+        
+        if not task:
+            print(f"[TaskPush] Task ID: {task_id} không tồn tại (đã bị xóa?). Dừng reminders.")
+            return
+        
+        is_completed = task.get('status') == 'completed'
+    except Exception as e:
+        print(f"[TaskPush] Error checking task #{task_id}: {e}")
+        return  # Dừng nếu lỗi
+        
     if is_completed:
         print(f"[TaskPush] Task ID: {task_id} đã hoàn thành. Dừng vòng lặp nhắc lại.")
         return # Dừng
@@ -2388,27 +2398,24 @@ def _push_task_notification_impl(
     except Exception as e:
         print(f"[TaskPush] ⚠️ FCM error: {e}")
     
-    # 3. (MỚI) Lên lịch kiểm tra lặp lại (nếu có) - CHỈ TẠO 1 JOB CHO LẦN TIẾP THEO
+    # 3. (UPDATED PostgreSQL) Lên lịch kiểm tra lặp lại (nếu có) - CHỈ TẠO 1 JOB CHO LẦN TIẾP THEO
     if repeat_min and repeat_min > 0:
         if not SCHEDULER:
             print("[TaskPush] Lỗi: Không tìm thấy SCHEDULER để lặp lại.")
             return
             
         try:
-            # Lấy recurrence_rule để check COUNT
-            conn = get_task_db_conn()
-            cursor = conn.cursor()
-            cursor.execute("SELECT recurrence_rule FROM tasks WHERE id = ?", (task_id,))
-            row = cursor.fetchone()
-            conn.close()
+            # Lấy recurrence_rule từ PostgreSQL
+            from task_module import task_manager as tm
+            task = tm.get_task_by_id(task_id)
             
-            if not row or not row[0]:
+            if not task or not task.get('recurrence_rule'):
                 print(f"[TaskPush] Task #{task_id} không có recurrence_rule, dừng lặp.")
                 return
             
-            recurrence_rule = row[0]
+            recurrence_rule = task['recurrence_rule']
             
-            # Parse COUNT từ rule (format: "FREQ=DAILY;INTERVAL=1;COUNT=5")
+            # Parse COUNT từ rule (format: "TYPE:REMIND;FREQ=MINUTELY;INTERVAL=1;COUNT=5")
             max_count = None
             current_count = 0
             
@@ -2419,34 +2426,40 @@ def _push_task_notification_impl(
                 except:
                     pass
             
-            # Lấy số lần đã lặp từ database (hoặc tạo bảng tracking)
-            conn = _get_user_db_conn()
-            cursor = conn.cursor()
+            # Lấy số lần đã lặp từ PostgreSQL (tạo bảng tracking)
+            from postgres_utils import execute_query
             
             # Tạo bảng tracking nếu chưa có
-            cursor.execute("""
-                CREATE TABLE IF NOT EXISTS task_repeat_count (
-                    task_id INTEGER PRIMARY KEY,
-                    repeat_count INTEGER DEFAULT 0,
-                    last_push_at DATETIME
-                )
-            """)
+            try:
+                execute_query("""
+                    CREATE TABLE IF NOT EXISTS task_repeat_count (
+                        task_id INTEGER PRIMARY KEY,
+                        repeat_count INTEGER DEFAULT 0,
+                        last_push_at TIMESTAMP
+                    )
+                """)
+            except:
+                pass
             
             # Lấy count hiện tại
-            cursor.execute("SELECT repeat_count FROM task_repeat_count WHERE task_id = ?", (task_id,))
-            count_row = cursor.fetchone()
+            count_result = execute_query(
+                "SELECT repeat_count FROM task_repeat_count WHERE task_id = %s",
+                params=(task_id,),
+                fetch=True
+            )
             
-            if count_row:
-                current_count = count_row[0] + 1
-                cursor.execute("UPDATE task_repeat_count SET repeat_count = ?, last_push_at = ? WHERE task_id = ?",
-                             (current_count, datetime.now(VN_TZ).isoformat(), task_id))
+            if count_result and len(count_result) > 0:
+                current_count = count_result[0]['repeat_count'] + 1
+                execute_query(
+                    "UPDATE task_repeat_count SET repeat_count = %s, last_push_at = NOW() WHERE task_id = %s",
+                    params=(current_count, task_id)
+                )
             else:
                 current_count = 1
-                cursor.execute("INSERT INTO task_repeat_count (task_id, repeat_count, last_push_at) VALUES (?, ?, ?)",
-                             (task_id, current_count, datetime.now(VN_TZ).isoformat()))
-            
-            conn.commit()
-            conn.close()
+                execute_query(
+                    "INSERT INTO task_repeat_count (task_id, repeat_count, last_push_at) VALUES (%s, %s, NOW())",
+                    params=(task_id, current_count)
+                )
             
             # Kiểm tra xem đã đạt COUNT chưa
             if max_count and current_count >= max_count:
@@ -2472,7 +2485,86 @@ def _push_task_notification_impl(
             )
         except Exception as e_sched:
             print(f"❌ Lỗi khi lên lịch lặp lại cho Task {task_id}: {e_sched}")
+
+
+def _schedule_task_reminder(
+    user_email: str,
+    task_id: int,
+    task_title: str,
+    recurrence_rule: str,
+    due_date: datetime
+) -> Optional[str]:
+    """
+    Schedule reminder job for PostgreSQL task.
+    Tích hợp PostgreSQL tasks với Chainlit APScheduler.
+    
+    Args:
+        user_email: Email người dùng
+        task_id: ID của task (PostgreSQL)
+        task_title: Tiêu đề task
+        recurrence_rule: Recurrence rule (TYPE:REMIND;FREQ=MINUTELY;...)
+        due_date: Thời điểm đến hạn
+        
+    Returns:
+        job_id nếu thành công, None nếu thất bại
+    """
+    if not SCHEDULER:
+        print("[TaskReminder] ERROR: No scheduler available")
+        return None
+    
+    if not recurrence_rule or 'TYPE:REMIND' not in recurrence_rule.upper():
+        return None
+    
+    # Parse recurrence_rule: "TYPE:REMIND;FREQ=MINUTELY;INTERVAL=1;COUNT=5"
+    repeat_min = None
+    
+    try:
+        rule_upper = recurrence_rule.upper()
+        
+        if 'FREQ=MINUTELY' in rule_upper:
+            # Extract INTERVAL
+            interval_match = re.search(r'INTERVAL=(\d+)', recurrence_rule, re.I)
+            repeat_min = int(interval_match.group(1)) if interval_match else 1
+        elif 'FREQ=HOURLY' in rule_upper:
+            interval_match = re.search(r'INTERVAL=(\d+)', recurrence_rule, re.I)
+            interval = int(interval_match.group(1)) if interval_match else 1
+            repeat_min = 60 * interval
+        elif 'FREQ=DAILY' in rule_upper:
+            interval_match = re.search(r'INTERVAL=(\d+)', recurrence_rule, re.I)
+            interval = int(interval_match.group(1)) if interval_match else 1
+            repeat_min = 24 * 60 * interval
+        
+        if not repeat_min:
+            print(f"[TaskReminder] Unsupported FREQ in rule: {recurrence_rule}")
+            return None
+        
+        # Get internal_session_id for push notification
+        internal_session_id = f"user-{user_email}"
+        
+        # Schedule first job
+        job_id = f"taskpush-{task_id}-{uuid.uuid4().hex[:6]}"
+        
+        SCHEDULER.add_job(
+            _push_task_notification,
+            trigger=DateTrigger(run_date=due_date, timezone=VN_TZ),
+            id=job_id,
+            args=[internal_session_id, task_title, task_id, repeat_min],
+            replace_existing=True,
+            misfire_grace_time=60
+        )
+        
+        print(f"✅ [TaskReminder] Scheduled reminder for task #{task_id} at {due_date}: job {job_id} (repeat every {repeat_min}min)")
+        return job_id
+        
+    except Exception as e:
+        print(f"❌ [TaskReminder] Error scheduling task #{task_id}: {e}")
+        import traceback
+        traceback.print_exc()
+        return None
+
+
 # =========================================================
+
 # =========================================================
 # 📇 MỚI: Quản lý Từ điển Fact (Fact Dictionary)
 # =========================================================

@@ -478,7 +478,7 @@ export default function TaskGrid() {
               ...t,
               title: editForm.title,
               description: editForm.description,
-              due_date: editForm.due_date,
+              due_date: convertFromDatetimeLocal(editForm.due_date), // Convert back to dd/mm/yyyy format
               priority: editForm.priority,
               tags: editForm.tags.split(',').map(t => t.trim()).filter(t => t),
               assigned_to: assignedJoined,
@@ -607,6 +607,7 @@ export default function TaskGrid() {
         border-radius: 12px;
         overflow: hidden;
         box-shadow: 0 1px 3px rgba(0,0,0,0.1);
+        width: 100%;
       }
       .tg-table thead {
         background: #f3f4f6;
@@ -857,6 +858,197 @@ export default function TaskGrid() {
         cursor: pointer;
       }
       .tg-btn-cancel:hover { background: #d1d5db; }
+
+      /* ========================================
+         DARK MODE OVERRIDES
+         ======================================== */
+      
+      /* Support both Chainlit .dark class AND data-theme attribute */
+      body[data-theme="dark"] .tg-table,
+      html.dark .tg-table {
+        background: #2d2d2d !important;
+        color: #e5e5e5 !important;
+      }
+      
+      body[data-theme="dark"] .tg-table thead,
+      html.dark .tg-table thead {
+        background: linear-gradient(135deg, #1a1a1a 0%, #2d2d2d 100%) !important;
+      }
+      
+      body[data-theme="dark"] .tg-table th,
+      html.dark .tg-table th {
+        color: #ffffff !important;
+        border-bottom-color: #404040 !important;
+      }
+      
+      body[data-theme="dark"] .tg-table td,
+      html.dark .tg-table td {
+        color: #e5e5e5 !important;
+        border-bottom-color: #3a3a3a !important;
+      }
+      
+      body[data-theme="dark"] .tg-table tbody tr:hover,
+      html.dark .tg-table tbody tr:hover {
+        background: linear-gradient(135deg, #3a3a3a 0%, #404040 100%) !important;
+      }
+      
+      body[data-theme="dark"] .tg-modal-overlay,
+      html.dark .tg-modal-overlay {
+        background: rgba(0, 0, 0, 0.8) !important;
+      }
+      
+      body[data-theme="dark"] .tg-modal,
+      html.dark .tg-modal {
+        background: rgba(45, 45, 45, 0.95) !important;
+        border-color: #404040 !important;
+      }
+      
+      body[data-theme="dark"] .tg-modal-title,
+      html.dark .tg-modal-title {
+        color: #ffffff !important;
+        border-bottom-color: #404040 !important;
+      }
+      
+      body[data-theme="dark"] .tg-modal-body,
+      html.dark .tg-modal-body {
+        color: #e5e5e5 !important;
+      }
+      
+      body[data-theme="dark"] .tg-modal-footer,
+      html.dark .tg-modal-footer {
+        background: #1a1a1a !important;
+        border-top-color: #404040 !important;
+      }
+      
+      /* Tables INSIDE modals need specific dark mode styling */
+      body[data-theme="dark"] .tg-modal-body .tg-table,
+      html.dark .tg-modal-body .tg-table,
+      body[data-theme="dark"] .tg-modal table,
+      html.dark .tg-modal table {
+        background: #2d2d2d !important;
+        color: #e5e5e5 !important;
+      }
+      
+      body[data-theme="dark"] .tg-modal-body .tg-table th,
+      html.dark .tg-modal-body .tg-table th,
+      body[data-theme="dark"] .tg-modal table th,
+      html.dark .tg-modal table th {
+        background: #1a1a1a !important;
+        color: #ffffff !important;
+        border-color: #404040 !important;
+      }
+      
+      body[data-theme="dark"] .tg-modal-body .tg-table td,
+      html.dark .tg-modal-body .tg-table td,
+      body[data-theme="dark"] .tg-modal table td,
+      html.dark .tg-modal table td {
+        border-color: #404040 !important;
+        color: #e5e5e5 !important;
+      }
+      
+      body[data-theme="dark"] .tg-modal-body .tg-table tbody tr:hover,
+      html.dark .tg-modal-body .tg-table tbody tr:hover,
+      body[data-theme="dark"] .tg-modal table tbody tr:hover,
+      html.dark .tg-modal table tbody tr:hover {
+        background: #3a3a3a !important;
+      }
+      
+      body[data-theme="dark"] .tg-form-group,
+      html.dark .tg-form-group {
+        background: rgba(45, 45, 45, 0.55) !important;
+        border-color: rgba(64, 64, 64, 0.35) !important;
+      }
+      
+      body[data-theme="dark"] .tg-form-label,
+      html.dark .tg-form-label {
+        color: #e5e5e5 !important;
+      }
+      
+      body[data-theme="dark"] .tg-form-input,
+      html.dark .tg-form-input,
+      body[data-theme="dark"] .tg-form-select,
+      html.dark .tg-form-select {
+        background: #3a3a3a !important;
+        color: #ffffff !important;
+        border-color: #555555 !important;
+      }
+      
+      body[data-theme="dark"] .tg-form-input::placeholder,
+      html.dark .tg-form-input::placeholder {
+        color: #999999 !important;
+      }
+      
+      body[data-theme="dark"] .tg-form-input:focus,
+      html.dark .tg-form-input:focus,
+      body[data-theme="dark"] .tg-form-select:focus,
+      html.dark .tg-form-select:focus {
+        border-color: #3b82f6 !important;
+      }
+      
+      body[data-theme="dark"] .tg-stat-card,
+      html.dark .tg-stat-card {
+        background: #2d2d2d !important;
+        box-shadow: 0 4px 12px rgba(0, 0, 0, 0.5) !important;
+      }
+      
+      body[data-theme="dark"] .tg-tab-button,
+      html.dark .tg-tab-button {
+        background: rgba(58, 58, 58, 0.6) !important;
+        color: #e5e5e5 !important;
+      }
+      
+      body[data-theme="dark"] .tg-tab-button.active,
+      html.dark .tg-tab-button.active {
+        background: rgba(59, 130, 246, 0.3) !important;
+        border-color: rgba(59, 130, 246, 0.6) !important;
+        color: #60a5fa !important;
+      }
+      
+      body[data-theme="dark"] .tg-tag,
+      html.dark .tg-tag {
+        background: #404040 !important;
+        color: #d1d5db !important;
+      }
+      
+      body[data-theme="dark"] .tg-user-select-container,
+      html.dark .tg-user-select-container {
+        background: #2d2d2d !important;
+        border-color: #404040 !important;
+      }
+      
+      body[data-theme="dark"] .tg-user-search,
+      html.dark .tg-user-search {
+        background: #3a3a3a !important;
+        color: #ffffff !important;
+        border-color: #555555 !important;
+      }
+      
+      body[data-theme="dark"] .tg-user-item,
+      html.dark .tg-user-item {
+        color: #e5e5e5 !important;
+      }
+      
+      body[data-theme="dark"] .tg-user-item:hover,
+      html.dark .tg-user-item:hover {
+        background: #3a3a3a !important;
+      }
+      
+      body[data-theme="dark"] .tg-selected-user,
+      html.dark .tg-selected-user {
+        background: #404040 !important;
+        color: #e5e5e5 !important;
+      }
+      
+      body[data-theme="dark"] .tg-loading-overlay,
+      html.dark .tg-loading-overlay {
+        background: rgba(0, 0, 0, 0.8) !important;
+      }
+      
+      body[data-theme="dark"] .tg-spinner,
+      html.dark .tg-spinner {
+        border-color: #404040 !important;
+        border-top-color: #3b82f6 !important;
+      }
     `),
 
     // Title

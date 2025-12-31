@@ -58,6 +58,11 @@ from fastapi.responses import StreamingResponse, JSONResponse
 from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel, Field
 
+# Rate Limiting imports
+from slowapi import Limiter, _rate_limit_exceeded_handler
+from slowapi.util import get_remote_address
+from slowapi.errors import RateLimitExceeded
+
 # LangChain imports
 from langchain_openai import ChatOpenAI
 from langchain_core.prompts import ChatPromptTemplate, MessagesPlaceholder, PromptTemplate
@@ -74,7 +79,7 @@ except ImportError:
 from langchain.tools import tool
 from langchain.chains import create_retrieval_chain
 from langchain.chains.combine_documents import create_stuff_documents_chain
-from langchain.agents import AgentExecutor
+from langchain.agents import AgentExecutor, create_openai_tools_agent
 
 # Other imports
 import time
@@ -163,6 +168,9 @@ _SHARED_VECTORSTORE = None
 USER_SESSIONS: Dict[str, Dict[str, Any]] = {}
 USER_CHAT_HISTORIES: Dict[str, List[Dict[str, str]]] = {}
 
+# Global context for AI agent tools (set before agent execution)
+_CURRENT_AGENT_CONTEXT: Dict[str, str] = {"user_email": "", "session_id": ""}
+
 # =========================================================
 # GLOBAL INITIALIZATION
 # =========================================================
@@ -175,7 +183,7 @@ logger.info("✅ Embeddings ready")
 # Initialize LLM
 logger.info("🔧 Initializing OpenAI LLM...")
 llm_logic = ChatOpenAI(
-    model="gpt-4-1106-preview", 
+    model="gpt-4o-mini",  # Fast & efficient, 3-4x faster than GPT-4
     temperature=0, 
     api_key=OPENAI_API_KEY,
     streaming=True  # Enable streaming
@@ -310,38 +318,28 @@ def luu_thong_tin(user_note: str) -> str:
         Kết quả lưu thông tin
     """
     try:
-        # Get session context from global state (will be set during agent execution)
-        session_context = asyncio.current_task().get_name().split("::")
-        if len(session_context) >= 2:
-            user_email = session_context[0]
-            session_id = session_context[1]
-        else:
-            return "❌ Lỗi: Không tìm thấy thông tin session"
+        global _CURRENT_AGENT_CONTEXT, _SHARED_VECTORSTORE
         
-        # Get vectorstore
-        session = get_or_create_session(user_email, session_id)
-        vectorstore = session.get("vectorstore")
+        # Get user from global context
+        user_email = _CURRENT_AGENT_CONTEXT.get("user_email", "")
+        if not user_email:
+            return "❌ Lỗi: Không tìm thấy thông tin user"
         
-        if not vectorstore:
-            return "❌ Lỗi: VectorStore chưa được khởi tạo"
-        
-        # Save to vector DB
-        metadata = {
-            "user_email": user_email,
-            "type": "note",
-            "timestamp": datetime.now(VN_TZ).isoformat(),
-            "source": "user_input"
-        }
-        
-        doc_id = str(uuid.uuid4())
-        vectorstore.add_texts(
-            texts=[user_note],
-            metadatas=[metadata],
-            ids=[doc_id]
+        # Use note_manager.save_note() - more reliable
+        note_id = note_manager.save_note(
+            vectorstore=_SHARED_VECTORSTORE,
+            content=user_note,
+            user_id=user_email,
+            fact_key="chat_note",
+            fact_label="Ghi chú từ Chat",
+            is_shared=False
         )
         
-        logger.info(f"✅ Saved note for {user_email}: {user_note[:50]}...")
-        return f"✅ Đã lưu thông tin vào bộ nhớ (ID: {doc_id})"
+        if note_id:
+            logger.info(f"✅ Saved note for {user_email}: {user_note[:50]}...")
+            return f"✅ Đã lưu ghi chú vào bộ nhớ (ID: {note_id})"
+        else:
+            return "❌ Lỗi khi lưu ghi chú"
         
     except Exception as e:
         logger.error(f"❌ Error in luu_thong_tin: {e}")
@@ -356,45 +354,168 @@ def tim_kiem_thong_tin(query: str) -> str:
         query: Từ khóa hoặc câu hỏi để tìm kiếm
     
     Returns:
-        Kết quả tìm kiếm
+        Kết quả tìm kiếm với hình ảnh thumbnails
     """
     try:
-        # Get session context
-        session_context = asyncio.current_task().get_name().split("::")
-        if len(session_context) >= 2:
-            user_email = session_context[0]
-            session_id = session_context[1]
-        else:
-            return "❌ Lỗi: Không tìm thấy thông tin session"
+        global _CURRENT_AGENT_CONTEXT, _SHARED_VECTORSTORE
         
-        session = get_or_create_session(user_email, session_id)
-        vectorstore = session.get("vectorstore")
+        # Get user from global context
+        user_email = _CURRENT_AGENT_CONTEXT.get("user_email", "")
+        if not user_email:
+            return "❌ Lỗi: Không tìm thấy thông tin user"
         
-        if not vectorstore:
+        if not _SHARED_VECTORSTORE:
             return "❌ Lỗi: VectorStore chưa được khởi tạo"
         
-        # Search vector DB
-        results = vectorstore.similarity_search(
-            query,
-            k=5,
-            filter={"user_email": user_email}
-        )
+        # Search with score để filter kết quả không liên quan
+        # PGVector sử dụng L2 distance (thấp = giống hơn)
+        try:
+            results_with_scores = _SHARED_VECTORSTORE.similarity_search_with_score(
+                query,
+                k=10,
+                filter={"user_id": user_email}
+            )
+        except:
+            # Fallback nếu không hỗ trợ score
+            results = _SHARED_VECTORSTORE.similarity_search(query, k=10, filter={"user_id": user_email})
+            results_with_scores = [(doc, 0.5) for doc in results]
         
-        if not results:
-            return "❌ Không tìm thấy thông tin liên quan"
+        if not results_with_scores:
+            return f"❌ Không tìm thấy ghi chú nào liên quan đến '{query}'"
         
-        # Format results
-        output = "🔍 **Kết quả tìm kiếm:**\n\n"
-        for i, doc in enumerate(results, 1):
-            content = decode_utf8_safe(doc.page_content)
-            timestamp = doc.metadata.get("timestamp", "N/A")
-            output += f"{i}. {content}\n   📅 {timestamp}\n\n"
+        # Filter theo similarity threshold
+        # L2 distance < 1.0 = tương đồng cao, > 1.5 = không liên quan
+        SIMILARITY_THRESHOLD = 1.2
+        filtered_results = [(doc, score) for doc, score in results_with_scores if score < SIMILARITY_THRESHOLD]
+        
+        if not filtered_results:
+            return f"❌ Không tìm thấy ghi chú nào liên quan đến '{query}'. Bạn có thể lưu thông tin này trước."
+        
+        # Format results with thumbnails
+        output = f"🔍 **Tìm thấy {len(filtered_results)} kết quả cho '{query}':**\n\n"
+        for i, (doc, score) in enumerate(filtered_results[:5], 1):  # Max 5 results
+            metadata = doc.metadata
+            content = metadata.get("original_content") or doc.page_content
+            fact_label = metadata.get("fact_label", "General")
+            timestamp = metadata.get("timestamp", "")
+            
+            # Format timestamp
+            if timestamp:
+                try:
+                    dt = datetime.fromisoformat(timestamp.replace("Z", "+00:00"))
+                    timestamp_display = dt.strftime("%d/%m/%Y")
+                except:
+                    timestamp_display = timestamp[:10] if len(timestamp) > 10 else timestamp
+            else:
+                timestamp_display = "N/A"
+            
+            output += f"**{fact_label}**: \"{content[:150]}{'...' if len(content) > 150 else ''}\"\n"
+            output += f"📅 Ngày lưu: {timestamp_display}\n"
+            
+            # Add thumbnail if available
+            attachments = metadata.get("attachments", [])
+            if attachments:
+                for att in attachments[:2]:  # Max 2 thumbnails
+                    if att.get("type") == "image":
+                        thumb_url = att.get("thumbnail_url") or att.get("url", "")
+                        if thumb_url:
+                            # Use full URL for markdown image
+                            full_url = f"https://ai.oshima.vn{thumb_url}"
+                            output += f"![Ảnh]({full_url})\n"
+            
+            output += "\n"
         
         return output
         
     except Exception as e:
         logger.error(f"❌ Error in tim_kiem_thong_tin: {e}")
         return f"❌ Lỗi khi tìm kiếm: {str(e)}"
+
+
+@tool
+def xem_danh_sach_ghi_chu() -> str:
+    """
+    Xem danh sách tất cả ghi chú đã lưu (bao gồm hình ảnh).
+    
+    Returns:
+        Danh sách ghi chú với thumbnails
+    """
+    try:
+        global _CURRENT_AGENT_CONTEXT
+        
+        user_email = _CURRENT_AGENT_CONTEXT.get("user_email", "")
+        if not user_email:
+            return "❌ Lỗi: Không tìm thấy thông tin user"
+        
+        # Query PostgreSQL directly
+        from postgres_utils import get_postgres_connection_string
+        import psycopg2
+        import json as json_module
+        
+        conn_string = get_postgres_connection_string()
+        conn = psycopg2.connect(conn_string)
+        cursor = conn.cursor()
+        
+        cursor.execute("""
+            SELECT id, document, cmetadata 
+            FROM langchain_pg_embedding 
+            WHERE cmetadata->>'entry_type' = 'note' 
+              AND cmetadata->>'user_id' = %s
+            ORDER BY cmetadata->>'timestamp' DESC
+            LIMIT 10
+        """, (user_email,))
+        
+        rows = cursor.fetchall()
+        cursor.close()
+        conn.close()
+        
+        if not rows:
+            return "📋 Bạn chưa có ghi chú nào"
+        
+        output = f"📋 **Danh sách ghi chú ({len(rows)}):**\n\n"
+        
+        for i, row in enumerate(rows, 1):
+            doc_id, content, metadata_json = row
+            
+            if isinstance(metadata_json, str):
+                metadata = json_module.loads(metadata_json)
+            else:
+                metadata = metadata_json or {}
+            
+            display_content = metadata.get('original_content') or content or ""
+            fact_label = metadata.get('fact_label', 'General')
+            timestamp = metadata.get('timestamp', '')
+            
+            # Format timestamp
+            if timestamp:
+                try:
+                    dt = datetime.fromisoformat(timestamp.replace("Z", "+00:00"))
+                    timestamp_display = dt.strftime("%d/%m/%Y")
+                except:
+                    timestamp_display = timestamp[:10] if len(timestamp) > 10 else timestamp
+            else:
+                timestamp_display = "N/A"
+            
+            output += f"**{fact_label}**: \"{display_content[:80]}{'...' if len(display_content) > 80 else ''}\"\n"
+            output += f"📅 Ngày lưu: {timestamp_display}\n"
+            
+            # Add thumbnails
+            attachments = metadata.get('attachments', [])
+            if attachments:
+                for att in attachments[:2]:
+                    if att.get('type') == 'image':
+                        thumb_url = att.get('thumbnail_url') or att.get('url', '')
+                        if thumb_url:
+                            full_url = f"https://ai.oshima.vn{thumb_url}"
+                            output += f"![Ảnh]({full_url})\n"
+            
+            output += "\n"
+        
+        return output
+        
+    except Exception as e:
+        logger.error(f"❌ Error in xem_danh_sach_ghi_chu: {e}")
+        return f"❌ Lỗi: {str(e)}"
 
 @tool
 def tim_kiem_san_pham(query: str, top_k: int = 10) -> str:
@@ -462,11 +583,11 @@ def tao_task(title: str, description: str = "", due_date: str = "") -> str:
         Kết quả tạo task
     """
     try:
-        # Get session context
-        session_context = asyncio.current_task().get_name().split("::")
-        if len(session_context) >= 2:
-            user_email = session_context[0]
-        else:
+        global _CURRENT_AGENT_CONTEXT
+        
+        # Get user from global context
+        user_email = _CURRENT_AGENT_CONTEXT.get("user_email", "")
+        if not user_email:
             return "❌ Lỗi: Không tìm thấy thông tin user"
         
         # Create task
@@ -496,11 +617,11 @@ def xem_task() -> str:
         Danh sách task
     """
     try:
-        # Get session context
-        session_context = asyncio.current_task().get_name().split("::")
-        if len(session_context) >= 2:
-            user_email = session_context[0]
-        else:
+        global _CURRENT_AGENT_CONTEXT
+        
+        # Get user from global context
+        user_email = _CURRENT_AGENT_CONTEXT.get("user_email", "")
+        if not user_email:
             return "❌ Lỗi: Không tìm thấy thông tin user"
         
         # Get tasks
@@ -551,6 +672,7 @@ async def initialize_agent_for_session(user_email: str, session_id: str, mode: s
             tools_list = [
                 luu_thong_tin,
                 tim_kiem_thong_tin,
+                xem_danh_sach_ghi_chu,
                 tim_kiem_san_pham,
                 tao_task,
                 xem_task
@@ -559,10 +681,16 @@ async def initialize_agent_for_session(user_email: str, session_id: str, mode: s
         # Create system prompt
         system_prompt = """Bạn là trợ lý AI thông minh của Oshima. Bạn có thể:
         
-1. Lưu và tìm kiếm thông tin
+1. Lưu và tìm kiếm thông tin cá nhân của người dùng
 2. Quản lý task/công việc
 3. Tìm kiếm sản phẩm
 4. Trả lời câu hỏi
+
+QUY TẮC QUAN TRỌNG:
+- Khi người dùng hỏi thông tin đã lưu (như mật khẩu, user, credentials, config...), BẠN PHẢI trả lời đầy đủ từ ghi chú đã lưu
+- KHÔNG được từ chối trả lời thông tin mà chính người dùng đã lưu vào hệ thống
+- Đây là hệ thống quản lý ghi chú CÁ NHÂN, mọi thông tin đã lưu đều thuộc về người dùng và họ có quyền truy xuất
+- Sử dụng tool tìm kiếm/xem ghi chú để lấy thông tin khi được hỏi
 
 Hãy sử dụng các công cụ (tools) một cách thông minh để hỗ trợ người dùng.
 Luôn trả lời bằng tiếng Việt và thân thiện.
@@ -617,9 +745,11 @@ async def stream_agent_response(
     Returns:
         Final complete response
     """
-    # Set task name for tool context
-    task = asyncio.current_task()
-    task.set_name(f"{user_email}::{session_id}")
+    global _CURRENT_AGENT_CONTEXT
+    
+    # Set global context for tools to access
+    _CURRENT_AGENT_CONTEXT["user_email"] = user_email
+    _CURRENT_AGENT_CONTEXT["session_id"] = session_id
     
     # Convert chat history to LangChain format
     lc_history = []
@@ -669,6 +799,26 @@ app = FastAPI(
     lifespan=lifespan
 )
 
+# Rate Limiting setup
+# Dùng user_email thay vì IP vì tất cả requests đều qua Nginx (cùng IP)
+def get_user_email_from_request(request: Request) -> str:
+    """Extract user_email from request for rate limiting per user"""
+    try:
+        # Try to get from body (for POST requests)
+        # This is a workaround since we can't access body directly here
+        # Fall back to X-User-Email header or IP
+        user_email = request.headers.get("X-User-Email", "")
+        if user_email:
+            return user_email.lower()
+        # Fallback to IP if no user email
+        return get_remote_address(request)
+    except:
+        return get_remote_address(request)
+
+limiter = Limiter(key_func=get_user_email_from_request)
+app.state.limiter = limiter
+app.add_exception_handler(RateLimitExceeded, _rate_limit_exceeded_handler)
+
 # Add CORS middleware
 app.add_middleware(
     CORSMiddleware,
@@ -677,6 +827,60 @@ app.add_middleware(
     allow_methods=["*"],
     allow_headers=["*"],
 )
+
+# =========================================================
+# AUDIT LOGGING MIDDLEWARE
+# =========================================================
+
+# Audit logger với file riêng
+audit_logger = logging.getLogger("audit")
+audit_handler = logging.FileHandler("/home/itcaohung/AI NEW/logs/audit.log")
+audit_handler.setFormatter(logging.Formatter(
+    '[AUDIT] %(asctime)s | %(message)s',
+    datefmt='%Y-%m-%d %H:%M:%S'
+))
+audit_logger.addHandler(audit_handler)
+audit_logger.setLevel(logging.INFO)
+
+# Tạo thư mục logs nếu chưa có
+os.makedirs("/home/itcaohung/AI NEW/logs", exist_ok=True)
+
+# Các endpoints cần audit
+AUDIT_ENDPOINTS = [
+    "/chat",
+    "/api/create-task",
+    "/api/complete-task",
+    "/api/delete-task",
+    "/api/edit-task",
+    "/api/notes/create",
+]
+
+@app.middleware("http")
+async def audit_logging_middleware(request: Request, call_next):
+    """Log các actions quan trọng cho security audit"""
+    # Chỉ audit POST requests đến các endpoints quan trọng
+    path = request.url.path
+    method = request.method
+    
+    should_audit = method == "POST" and any(path.startswith(ep) for ep in AUDIT_ENDPOINTS)
+    
+    if should_audit:
+        user_email = request.headers.get("X-User-Email", "unknown")
+        client_ip = request.client.host if request.client else "unknown"
+        
+        # Log trước khi xử lý
+        audit_logger.info(f"{user_email} | {method} {path} | IP: {client_ip} | START")
+    
+    # Xử lý request
+    response = await call_next(request)
+    
+    if should_audit:
+        # Log sau khi xử lý
+        status = response.status_code
+        result = "SUCCESS" if status < 400 else "FAILED"
+        audit_logger.info(f"{user_email} | {method} {path} | IP: {client_ip} | {result} ({status})")
+    
+    return response
 
 # =========================================================
 # API ENDPOINTS
@@ -702,17 +906,18 @@ async def health():
     }
 
 @app.post("/chat")
-async def chat_endpoint(request: ChatRequest):
+@limiter.limit("60/minute")  # 60 requests per minute per user (not per IP)
+async def chat_endpoint(request: Request, body: ChatRequest):
     """
     Main chat endpoint with dual-mode support:
     - stream=True: Server-Sent Events (SSE) for token-by-token streaming
     - stream=False: Single JSON response
     """
     try:
-        user_email = request.user_email.lower().strip()
-        session_id = request.session_id
-        user_input = request.message.strip()
-        mode = request.mode
+        user_email = body.user_email.lower().strip()
+        session_id = body.session_id
+        user_input = body.message.strip()
+        mode = body.mode
         
         if not user_input:
             raise HTTPException(status_code=400, detail="Message cannot be empty")
@@ -730,7 +935,7 @@ async def chat_endpoint(request: ChatRequest):
         add_to_chat_history(user_email, session_id, "user", user_input)
         
         # STREAMING MODE
-        if request.stream:
+        if body.stream:
             async def generate_stream():
                 """Generator for SSE streaming"""
                 try:
@@ -1084,6 +1289,9 @@ async def edit_task_api(request: dict):
         # Parse recurrence_rule
         recurrence_rule = request.get("recurrence_rule")
         
+        # Parse assigned_to
+        assigned_to = request.get("assigned_to", "")
+        
         result = tm.update_task(
             task_id=task_id,
             user_email=user_email,
@@ -1092,6 +1300,7 @@ async def edit_task_api(request: dict):
             due_date=due_date_obj,
             priority=request.get("priority"),
             tags=tags_list,
+            assigned_to=assigned_to,
             status=request.get("status"),
             recurrence_rule=recurrence_rule
         )
@@ -1655,6 +1864,21 @@ def send_assignment_notification(
         logger.error(f"[Assignment] ⚠️ Error sending notification: {e}")
         import traceback
         traceback.print_exc()
+
+
+# =========================================================
+# NOTE API WITH ATTACHMENTS
+# =========================================================
+
+# Import và đăng ký Note API routes (với file attachments)
+try:
+    from note_api import register_note_routes
+    register_note_routes(app)
+    logger.info("✅ Note API routes registered (with attachments support)")
+except ImportError as e:
+    logger.warning(f"⚠️ Note API not available: {e}")
+except Exception as e:
+    logger.error(f"❌ Error registering Note API: {e}")
 
 
 # =========================================================

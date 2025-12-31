@@ -102,6 +102,36 @@ def create_task(
             create_acknowledgment_request(task_id, email)
             print(f"✅ [Task #{task_id}] Created acknowledgment request for {email}")
     
+    # NEW: Schedule reminder if recurrence_rule has TYPE:REMIND
+    if task_id and recurrence_rule and 'TYPE:REMIND' in recurrence_rule.upper() and due_date:
+        try:
+            # Import scheduler function from app.py
+            import sys
+            import os
+            app_path = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+            if app_path not in sys.path:
+                sys.path.insert(0, app_path)
+            
+            from app import _schedule_task_reminder
+            
+            job_id = _schedule_task_reminder(
+                user_email=user_email or assigned_by,
+                task_id=task_id,
+                task_title=title,
+                recurrence_rule=recurrence_rule,
+                due_date=due_date
+            )
+            
+            # Update task with scheduler_job_id
+            if job_id:
+                execute_query(
+                    "UPDATE tasks SET scheduler_job_id = %s WHERE id = %s",
+                    params=(job_id, task_id)
+                )
+                print(f"✅ [Task #{task_id}] Reminder scheduled: {job_id}")
+        except Exception as e:
+            print(f"⚠️ [Task #{task_id}] Failed to schedule reminder: {e}")
+    
     return task_id
 
 def get_tasks(
@@ -345,39 +375,67 @@ def get_overdue_tasks(user_email: Optional[str] = None) -> List[Dict]:
     return tasks
 
 def get_task_stats(user_email: str) -> Dict:
-    """Thống kê tasks"""
+    """Thống kê tasks - Enhanced với pending_acceptance, in_progress, high_priority"""
     stats = {
         'total': 0,
         'pending': 0,
+        'pending_acceptance': 0,  # NEW: đang chờ xác nhận
+        'in_progress': 0,         # NEW: đang thực hiện
         'completed': 0,
         'overdue': 0,
+        'high_priority': 0,       # NEW: ưu tiên cao (chưa hoàn thành)
         'by_priority': {'high': 0, 'medium': 0, 'low': 0}
     }
     
-    # Total
-    query = "SELECT COUNT(*) as count FROM tasks WHERE (user_email = %s OR assigned_to = %s)"
-    result = execute_query(query, params=(user_email, user_email), fetch=True)
+    # Total - tất cả tasks liên quan đến user
+    query = "SELECT COUNT(*) as count FROM tasks WHERE (user_email = %s OR assigned_to LIKE %s)"
+    result = execute_query(query, params=(user_email, f'%{user_email}%'), fetch=True)
     stats['total'] = result[0]['count'] if result else 0
     
-    # Pending
-    query = "SELECT COUNT(*) as count FROM tasks WHERE (user_email = %s OR assigned_to = %s) AND status = 'pending'"
-    result = execute_query(query, params=(user_email, user_email), fetch=True)
+    # Pending - task chưa giao ai, tự làm
+    query = "SELECT COUNT(*) as count FROM tasks WHERE (user_email = %s OR assigned_to LIKE %s) AND status = 'pending'"
+    result = execute_query(query, params=(user_email, f'%{user_email}%'), fetch=True)
     stats['pending'] = result[0]['count'] if result else 0
     
+    # Pending Acceptance - đang chờ xác nhận
+    query = "SELECT COUNT(*) as count FROM tasks WHERE (user_email = %s OR assigned_to LIKE %s) AND status = 'pending_acceptance'"
+    result = execute_query(query, params=(user_email, f'%{user_email}%'), fetch=True)
+    stats['pending_acceptance'] = result[0]['count'] if result else 0
+    
+    # In Progress - đang thực hiện
+    query = "SELECT COUNT(*) as count FROM tasks WHERE (user_email = %s OR assigned_to LIKE %s) AND status = 'in_progress'"
+    result = execute_query(query, params=(user_email, f'%{user_email}%'), fetch=True)
+    stats['in_progress'] = result[0]['count'] if result else 0
+    
     # Completed
-    query = "SELECT COUNT(*) as count FROM tasks WHERE (user_email = %s OR assigned_to = %s) AND status = 'completed'"
-    result = execute_query(query, params=(user_email, user_email), fetch=True)
+    query = "SELECT COUNT(*) as count FROM tasks WHERE (user_email = %s OR assigned_to LIKE %s) AND status = 'completed'"
+    result = execute_query(query, params=(user_email, f'%{user_email}%'), fetch=True)
     stats['completed'] = result[0]['count'] if result else 0
     
-    # Overdue
-    query = "SELECT COUNT(*) as count FROM tasks WHERE (user_email = %s OR assigned_to = %s) AND status = 'pending' AND due_date IS NOT NULL AND to_timestamp(due_date, 'DD/MM/YYYY HH24:MI') < NOW()"
-    result = execute_query(query, params=(user_email, user_email), fetch=True)
+    # Overdue - quá hạn (bao gồm pending, pending_acceptance, in_progress)
+    query = """SELECT COUNT(*) as count FROM tasks 
+               WHERE (user_email = %s OR assigned_to LIKE %s) 
+               AND status IN ('pending', 'pending_acceptance', 'in_progress') 
+               AND due_date IS NOT NULL 
+               AND to_timestamp(due_date, 'DD/MM/YYYY HH24:MI') < NOW()"""
+    result = execute_query(query, params=(user_email, f'%{user_email}%'), fetch=True)
     stats['overdue'] = result[0]['count'] if result else 0
     
-    # By priority
+    # High Priority - ưu tiên cao chưa hoàn thành
+    query = """SELECT COUNT(*) as count FROM tasks 
+               WHERE (user_email = %s OR assigned_to LIKE %s) 
+               AND priority = 'high' 
+               AND status != 'completed'"""
+    result = execute_query(query, params=(user_email, f'%{user_email}%'), fetch=True)
+    stats['high_priority'] = result[0]['count'] if result else 0
+    
+    # By priority - chỉ tính task chưa hoàn thành
     for priority in ['high', 'medium', 'low']:
-        query = "SELECT COUNT(*) as count FROM tasks WHERE (user_email = %s OR assigned_to = %s) AND priority = %s AND status = 'pending'"
-        result = execute_query(query, params=(user_email, user_email, priority), fetch=True)
+        query = """SELECT COUNT(*) as count FROM tasks 
+                   WHERE (user_email = %s OR assigned_to LIKE %s) 
+                   AND priority = %s 
+                   AND status != 'completed'"""
+        result = execute_query(query, params=(user_email, f'%{user_email}%', priority), fetch=True)
         stats['by_priority'][priority] = result[0]['count'] if result else 0
     
     return stats
@@ -581,7 +639,20 @@ def get_tasks_with_acknowledgment_status(user_email: str) -> List[Dict]:
             
             # Kiểm tra xem user hiện tại đã acknowledge chưa
             user_ack = next((a for a in ack_status if a['user_email'] == user_email), None)
-            task['user_acknowledged'] = user_ack.get('acknowledged', False) if user_ack else True
+            
+            # Logic đúng:
+            # - Nếu task KHÔNG assigned cho user này (task của người khác/tự tạo) → user_acknowledged = True (không cần xác nhận)
+            # - Nếu task assigned cho user này VÀ có ack record → lấy giá trị acknowledged
+            # - Nếu task assigned cho user này NHƯNG chưa có ack record → user_acknowledged = False
+            assigned_to = task.get('assigned_to', '')
+            is_assigned_to_me = assigned_to and user_email in assigned_to
+            
+            if is_assigned_to_me:
+                # User được giao task → Check acknowledgment
+                task['user_acknowledged'] = user_ack.get('acknowledged', False) if user_ack else False
+            else:
+                # User KHÔNG được giao task (creator hoặc xem task khác) → True (không cần xác nhận)
+                task['user_acknowledged'] = True
             
             # Xác định action cần làm
             if task.get('status') == TASK_STATUS_PENDING_ACCEPTANCE:

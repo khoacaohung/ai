@@ -1,0 +1,18 @@
+[Unit]
+Description=OSHIMA AI Assistant - Chainlit Application
+After=network.target postgresql.service
+Requires=postgresql.service
+
+[Service]
+Type=simple
+User=itcaohung
+Group=itcaohung
+WorkingDirectory=/home/itcaohung
+ExecStart=/bin/bash "/home/itcaohung/AI NEW/run_chainlit_production.sh"
+Restart=always
+RestartSec=10
+StandardOutput=append:/var/log/oshima-ai/app.log
+StandardError=append:/var/log/oshima-ai/error.log
+
+[Install]
+WantedBy=multi-user.target

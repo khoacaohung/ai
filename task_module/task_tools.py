@@ -481,7 +481,8 @@ Chỉ trả về các tag (1-3 tag), cách nhau bởi dấu phẩy:"""
                             "title": f"📋 Danh sách công việc ({filter_status})",
                             "tasks": tasks_data,
                             "stats": stats,
-                            "currentUserEmail": user_email
+                            "currentUserEmail": user_email,
+                            "apiBaseUrl": ""  # Empty string = relative path for nginx proxy
                         }
                     )
                 ]

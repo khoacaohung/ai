@@ -1,0 +1,44 @@
+[AUDIT] 2025-12-27 20:54:30 | unknown | POST /api/notes/create-with-files | IP: 222.254.211.137 | START
+[AUDIT] 2025-12-27 20:54:43 | unknown | POST /api/notes/create-with-files | IP: 222.254.211.137 | SUCCESS (200)
+[AUDIT] 2025-12-27 20:55:14 | unknown | POST /api/notes/create-with-files | IP: 222.254.211.137 | START
+[AUDIT] 2025-12-27 20:55:17 | unknown | POST /api/notes/create-with-files | IP: 222.254.211.137 | SUCCESS (200)
+[AUDIT] 2025-12-27 20:56:15 | admin@oshima.vn | POST /chat | IP: 222.254.211.137 | START
+[AUDIT] 2025-12-27 20:56:15 | admin@oshima.vn | POST /chat | IP: 222.254.211.137 | FAILED (500)
+[AUDIT] 2025-12-27 21:33:59 | unknown | POST /api/notes/create-with-files | IP: 222.254.211.137 | START
+[AUDIT] 2025-12-27 21:34:15 | unknown | POST /api/notes/create-with-files | IP: 222.254.211.137 | SUCCESS (200)
+[AUDIT] 2025-12-27 21:34:15 | admin@oshima.vn | POST /chat | IP: 222.254.211.137 | START
+[AUDIT] 2025-12-27 21:34:15 | admin@oshima.vn | POST /chat | IP: 222.254.211.137 | FAILED (500)
+[AUDIT] 2025-12-27 21:37:53 | unknown | POST /api/notes/create-with-files | IP: 222.254.211.137 | START
+[AUDIT] 2025-12-27 21:37:55 | unknown | POST /api/notes/create-with-files | IP: 222.254.211.137 | SUCCESS (200)
+[AUDIT] 2025-12-27 21:37:55 | admin@oshima.vn | POST /chat | IP: 222.254.211.137 | START
+[AUDIT] 2025-12-27 21:37:55 | admin@oshima.vn | POST /chat | IP: 222.254.211.137 | FAILED (500)
+[AUDIT] 2025-12-27 21:38:51 | test@example.com | POST /chat | IP: 127.0.0.1 | START
+[AUDIT] 2025-12-27 21:38:51 | test@example.com | POST /chat | IP: 127.0.0.1 | FAILED (500)
+[AUDIT] 2025-12-27 21:40:17 | test@example.com | POST /chat | IP: 127.0.0.1 | START
+[AUDIT] 2025-12-27 21:40:20 | test@example.com | POST /chat | IP: 127.0.0.1 | SUCCESS (200)
+[AUDIT] 2025-12-27 21:42:15 | unknown | POST /api/notes/create-with-files | IP: 222.254.211.137 | START
+[AUDIT] 2025-12-27 21:42:28 | unknown | POST /api/notes/create-with-files | IP: 222.254.211.137 | SUCCESS (200)
+[AUDIT] 2025-12-27 21:42:28 | admin@oshima.vn | POST /chat | IP: 222.254.211.137 | START
+[AUDIT] 2025-12-27 21:42:28 | admin@oshima.vn | POST /chat | IP: 222.254.211.137 | SUCCESS (200)
+[AUDIT] 2025-12-27 21:42:55 | unknown | POST /api/notes/create-with-files | IP: 222.254.211.137 | START
+[AUDIT] 2025-12-27 21:42:57 | unknown | POST /api/notes/create-with-files | IP: 222.254.211.137 | SUCCESS (200)
+[AUDIT] 2025-12-27 21:42:57 | admin@oshima.vn | POST /chat | IP: 222.254.211.137 | START
+[AUDIT] 2025-12-27 21:42:57 | admin@oshima.vn | POST /chat | IP: 222.254.211.137 | SUCCESS (200)
+[AUDIT] 2025-12-27 21:49:48 | test@example.com | POST /chat | IP: 127.0.0.1 | START
+[AUDIT] 2025-12-27 21:50:06 | test@example.com | POST /chat | IP: 127.0.0.1 | SUCCESS (200)
+[AUDIT] 2025-12-27 21:56:18 | unknown | POST /api/notes/create-with-files | IP: 222.254.211.137 | START
+[AUDIT] 2025-12-27 21:56:19 | unknown | POST /api/notes/create-with-files | IP: 222.254.211.137 | SUCCESS (200)
+[AUDIT] 2025-12-27 21:56:19 | admin@oshima.vn | POST /chat | IP: 222.254.211.137 | START
+[AUDIT] 2025-12-27 21:56:19 | admin@oshima.vn | POST /chat | IP: 222.254.211.137 | SUCCESS (200)
+[AUDIT] 2025-12-27 21:57:05 | unknown | POST /api/notes/create-with-files | IP: 222.254.211.137 | START
+[AUDIT] 2025-12-27 21:57:18 | unknown | POST /api/notes/create-with-files | IP: 222.254.211.137 | SUCCESS (200)
+[AUDIT] 2025-12-27 21:57:18 | admin@oshima.vn | POST /chat | IP: 222.254.211.137 | START
+[AUDIT] 2025-12-27 21:57:18 | admin@oshima.vn | POST /chat | IP: 222.254.211.137 | SUCCESS (200)
+[AUDIT] 2025-12-27 21:57:34 | admin@oshima.vn | POST /chat | IP: 222.254.211.137 | START
+[AUDIT] 2025-12-27 21:57:34 | admin@oshima.vn | POST /chat | IP: 222.254.211.137 | SUCCESS (200)
+[AUDIT] 2025-12-27 22:00:40 | admin@oshima.vn | POST /chat | IP: 222.254.211.137 | START
+[AUDIT] 2025-12-27 22:00:40 | admin@oshima.vn | POST /chat | IP: 222.254.211.137 | SUCCESS (200)
+[AUDIT] 2025-12-27 22:01:53 | admin@oshima.vn | POST /chat | IP: 222.254.211.137 | START
+[AUDIT] 2025-12-27 22:01:53 | admin@oshima.vn | POST /chat | IP: 222.254.211.137 | SUCCESS (200)
+[AUDIT] 2025-12-27 22:04:38 | admin@oshima.vn | POST /chat | IP: 222.254.211.137 | START
+[AUDIT] 2025-12-27 22:04:38 | admin@oshima.vn | POST /chat | IP: 222.254.211.137 | SUCCESS (200)

@@ -2,6 +2,45 @@
 (function () {
   const LOG = (...a) => console.log("[notify.js]", ...a);
 
+  // === CHAINLIT THEME SYNC ===============================================
+  // Đồng bộ với theme selection của Chainlit (không force dark mode)
+  // Chainlit tự động set data-theme attribute, CSS sẽ tự apply
+
+  function logThemeStatus() {
+    const theme = document.body.getAttribute('data-theme');
+    LOG(`🎨 Current theme: ${theme || 'not set'} `);
+
+    // Verify dark mode CSS is working
+    if (theme === 'dark') {
+      LOG('✅ Dark mode is active - tables/modals should be dark');
+    } else {
+      LOG('💡 Light mode is active - tables/modals should be light');
+    }
+  }
+
+  // Log theme on page load
+  if (document.readyState === 'loading') {
+    document.addEventListener('DOMContentLoaded', logThemeStatus);
+  } else {
+    logThemeStatus();
+  }
+
+  // Watch for theme changes (when user switches in Chainlit settings)
+  const themeObserver = new MutationObserver((mutations) => {
+    mutations.forEach((mutation) => {
+      if (mutation.type === 'attributes' && mutation.attributeName === 'data-theme') {
+        logThemeStatus();
+      }
+    });
+  });
+
+  // Start observing body for theme changes
+  if (document.body) {
+    themeObserver.observe(document.body, { attributes: true });
+    LOG('👀 Watching for Chainlit theme changes...');
+  }
+  // ======================================================================
+
   // === 0) Firebase Cloud Messaging Setup ===============================
   let fcmToken = null;
   let messaging = null;

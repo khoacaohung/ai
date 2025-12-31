@@ -76,3 +76,77 @@ nohup: ignoring input
 [on_chat_start] Could not check pending messages: HTTPConnectionPool(host='127.0.0.1', port=9002): Max retries exceeded with url: /api/get-pending-message (Caused by NewConnectionError('<urllib3.connection.HTTPConnection object at 0x7fec2519ac20>: Failed to establish a new connection: [Errno 111] Connection refused'))
 📋 [Task UI] User onsm@oshima.vn có 0 task(s) đang chờ xác nhận
 2025-12-11 22:23:46 - Data layer is not initialized.
+[Task Notification] Found 2 new pending notifications.
+⏳ [Task Notification] User lekhoa.lekhoa2@gmail.com not online, notification #99 queued (will retry on login).
+⏳ [Task Notification] User mads@oshima.vn not online, notification #111 queued (will retry on login).
+🤖 [Session] User chọn AGENT Mode (default)
+[Session] Đã đăng nhập. Bắt đầu setup cho: onsm@oshima.vn
+✅ [Session] Đã tạo Internal ID (Tab ID): ea809024-1fbb-4129-ba4d-211d38b58ccb
+🔑 [Session] User onsm@oshima.vn LÀ ADMIN (Name: 'Lê Đặng Anh Khoa').
+✅ [on_chat_start] User email: onsm@oshima.vn
+[Shared DB] Sử dụng lại Shared VectorStore đã có (user: onsm@oshima.vn)
+✅ VectorStore cho user 'onsm@oshima.vn' đã sẵn sàng (mode=Similarity K=100)
+[DEBUG on_chat_start] user_id_str = onsm@oshima.vn
+[DEBUG on_chat_start] ACTIVE_SESSION_QUEUES before poller: ['onsm@oshima.vn']
+✅ [on_chat_start] Đã khởi động session_receiver_poller
+[Session] Mode hiện tại: AGENT
+✅ [Session] Đã load 374 tin nhắn từ session: persistent_onsm_at_oshima_vn
+[DEBUG Poller] session_receiver_poller() được gọi!
+[DEBUG Poller] Lấy user_id_str từ session: onsm@oshima.vn
+✅ [Thuê bao] Đã ĐĂNG KÝ cho User onsm@oshima.vn (Tổng số tab: 2)
+✅ Kết nối OpenAI OK.
+✅ [HYBRID AGENT] Đã tạo 1 Agent duy nhất (1 LLM Call) theo logic 2 bước.
+[on_chat_start] Could not check pending messages: HTTPConnectionPool(host='127.0.0.1', port=9002): Max retries exceeded with url: /api/get-pending-message (Caused by NewConnectionError('<urllib3.connection.HTTPConnection object at 0x7fec1dec7d60>: Failed to establish a new connection: [Errno 111] Connection refused'))
+📋 [Task UI] User onsm@oshima.vn có 0 task(s) đang chờ xác nhận
+[Thuê bao] onsm@oshima.vn đã dừng.
+[Thuê bao] Đã HỦY ĐĂNG KÝ cho User onsm@oshima.vn (Còn lại: 1 tab)
+[Thuê bao] onsm@oshima.vn đã dừng.
+[Thuê bao] Đã HỦY ĐĂNG KÝ cho User onsm@oshima.vn (Còn lại: 0 tab)
+[Session] Đã hủy task 'Thuê bao' cho ea809024-1fbb-4129-ba4d-211d38b58ccb
+[Session] Đã hủy task 'Thuê bao' cho f7e32afd-3297-40a1-bfed-2cfc814d5007
+2025-12-12 21:47:36 - Translated markdown file for en-US not found. Defaulting to chainlit.md.
+2025-12-12 21:47:37 - Translated markdown file for en-US not found. Defaulting to chainlit.md.
+🤖 [Session] User chọn AGENT Mode (default)
+[Session] Đã đăng nhập. Bắt đầu setup cho: onsm@oshima.vn
+✅ [Session] Đã tạo Internal ID (Tab ID): 64ccd5bf-89dc-4afa-9dc3-b9bcb742ac0a
+🔑 [Session] User onsm@oshima.vn LÀ ADMIN (Name: 'Lê Đặng Anh Khoa').
+✅ [on_chat_start] User email: onsm@oshima.vn
+[Shared DB] Sử dụng lại Shared VectorStore đã có (user: onsm@oshima.vn)
+✅ VectorStore cho user 'onsm@oshima.vn' đã sẵn sàng (mode=Similarity K=100)
+[DEBUG on_chat_start] user_id_str = onsm@oshima.vn
+[DEBUG on_chat_start] ACTIVE_SESSION_QUEUES before poller: ['onsm@oshima.vn']
+✅ [on_chat_start] Đã khởi động session_receiver_poller
+[Session] Mode hiện tại: AGENT
+✅ [Session] Đã load 378 tin nhắn từ session: persistent_onsm_at_oshima_vn
+[DEBUG Poller] session_receiver_poller() được gọi!
+[DEBUG Poller] Lấy user_id_str từ session: onsm@oshima.vn
+✅ [Thuê bao] Đã ĐĂNG KÝ cho User onsm@oshima.vn (Tổng số tab: 1)
+✅ Kết nối OpenAI OK.
+✅ [HYBRID AGENT] Đã tạo 1 Agent duy nhất (1 LLM Call) theo logic 2 bước.
+2025-12-12 21:47:38 - Translated markdown file for en-US not found. Defaulting to chainlit.md.
+[on_chat_start] Could not check pending messages: HTTPConnectionPool(host='127.0.0.1', port=9002): Max retries exceeded with url: /api/get-pending-message (Caused by NewConnectionError('<urllib3.connection.HTTPConnection object at 0x7fec1dd6cf10>: Failed to establish a new connection: [Errno 111] Connection refused'))
+📋 [Task UI] User onsm@oshima.vn có 0 task(s) đang chờ xác nhận
+[Thuê bao] onsm@oshima.vn đã dừng.
+[Thuê bao] Đã HỦY ĐĂNG KÝ cho User onsm@oshima.vn (Còn lại: 0 tab)
+2025-12-12 21:47:38 - Translated markdown file for en-US not found. Defaulting to chainlit.md.
+2025-12-12 21:47:38 - Translated markdown file for en-US not found. Defaulting to chainlit.md.
+[Session] Đã hủy task 'Thuê bao' cho 64ccd5bf-89dc-4afa-9dc3-b9bcb742ac0a
+🤖 [Session] User chọn AGENT Mode (default)
+[Session] Đã đăng nhập. Bắt đầu setup cho: onsm@oshima.vn
+✅ [Session] Đã tạo Internal ID (Tab ID): 2cfc4bbf-829f-408d-816c-37e71d99b918
+🔑 [Session] User onsm@oshima.vn LÀ ADMIN (Name: 'Lê Đặng Anh Khoa').
+✅ [on_chat_start] User email: onsm@oshima.vn
+[Shared DB] Sử dụng lại Shared VectorStore đã có (user: onsm@oshima.vn)
+✅ VectorStore cho user 'onsm@oshima.vn' đã sẵn sàng (mode=Similarity K=100)
+[DEBUG on_chat_start] user_id_str = onsm@oshima.vn
+[DEBUG on_chat_start] ACTIVE_SESSION_QUEUES before poller: ['onsm@oshima.vn']
+✅ [on_chat_start] Đã khởi động session_receiver_poller
+[Session] Mode hiện tại: AGENT
+✅ [Session] Đã load 378 tin nhắn từ session: persistent_onsm_at_oshima_vn
+[DEBUG Poller] session_receiver_poller() được gọi!
+[DEBUG Poller] Lấy user_id_str từ session: onsm@oshima.vn
+✅ [Thuê bao] Đã ĐĂNG KÝ cho User onsm@oshima.vn (Tổng số tab: 1)
+✅ Kết nối OpenAI OK.
+✅ [HYBRID AGENT] Đã tạo 1 Agent duy nhất (1 LLM Call) theo logic 2 bước.
+[on_chat_start] Could not check pending messages: HTTPConnectionPool(host='127.0.0.1', port=9002): Max retries exceeded with url: /api/get-pending-message (Caused by NewConnectionError('<urllib3.connection.HTTPConnection object at 0x7fec1ddcb3a0>: Failed to establish a new connection: [Errno 111] Connection refused'))
+2025-12-12 21:47:39 - Translated markdown file for en-US not found. Defaulting to chainlit.md.
