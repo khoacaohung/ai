@@ -111,11 +111,11 @@ async def auth_login(request: Request):
         return JSONResponse(status_code=429, content={"error": "too many attempts, try again later"})
 
     now = auth_store.now_epoch()
-    # Email must be an enabled auth-role user (ocrm_auth_user) AND enrolled AND
-    # present a valid, unused TOTP code. No early return for unknown/unauthorized
-    # so timing does not reveal which emails exist.
+    # Two gates: (1) email must be an enabled auth-role user (ocrm_auth_user) AND
+    # (2) the code must match the ONE shared TOTP secret. No early return for
+    # unknown/unauthorized so timing does not reveal which emails exist.
     authorized = await user_directory.email_is_authorized(user) if user else False
-    secret = auth_store.get_secret(user) if user else None
+    secret = auth_store.get_shared_secret()
     probe_secret = secret if secret is not None else auth_totp.random_base32()
     matched = auth_totp.verify(probe_secret, code, now)
     ok = authorized and secret is not None and matched is not None and auth_store.accept_step(user, matched)

@@ -32,6 +32,11 @@ class TestStore(unittest.TestCase):
         self.assertEqual(st.get_secret("u"), "SECRET32")
         self.assertIsNone(st.get_secret("nobody"))
 
+    def test_shared_secret(self):
+        self.assertIsNone(st.get_shared_secret())
+        st.set_shared_secret("SHARED32SECRETVALUE")
+        self.assertEqual(st.get_shared_secret(), "SHARED32SECRETVALUE")
+
     def test_accept_step_anti_replay(self):
         self.assertTrue(st.accept_step("u", 100))
         self.assertFalse(st.accept_step("u", 100))  # same step = replay

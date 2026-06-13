@@ -95,14 +95,32 @@ def _ascii_qr(data: str) -> Optional[str]:
 
 
 def main(argv: List[str]) -> int:
-    """Admin enroll: `python -m ai_cli_gateway.auth_totp enroll <user>`."""
+    """Admin: `shared [--new]` prints the ONE team QR; `enroll <email>` is legacy
+    per-user (login uses the shared secret + an auth-role email check)."""
+    from . import auth_store
+
+    if argv and argv[0] == "shared":
+        secret = auth_store.get_shared_secret()
+        if secret is None or "--new" in argv:
+            secret = random_base32()
+            auth_store.set_shared_secret(secret)
+            print("Generated NEW shared TOTP secret (everyone scans this one QR).")
+        else:
+            print("Existing shared TOTP secret (pass --new to rotate it).")
+        uri = build_otpauth_uri("shared", secret)
+        print(f"Shared secret: {secret}")
+        print(f"otpauth URI: {uri}")
+        qr = _ascii_qr(uri)
+        print(qr if qr else "(pip install qrcode to render an ASCII QR)")
+        return 0
+
     if len(argv) < 2 or argv[0] != "enroll":
-        print("usage: python -m ai_cli_gateway.auth_totp enroll <user>")
+        print("usage: python -m ai_cli_gateway.auth_totp shared [--new]  |  enroll <email>")
         return 2
     user = argv[1]
     import asyncio
 
-    from . import auth_store, user_directory
+    from . import user_directory
 
     if not asyncio.run(user_directory.email_is_authorized(user)):
         print(f"Refusing to enroll '{user}': not an enabled auth-role user (ocrm_auth_user). "

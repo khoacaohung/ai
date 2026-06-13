@@ -47,7 +47,7 @@ class TestAuthChat(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.mkdtemp()
         os.environ["AI_CLI_AUTH_DIR"] = self.tmp  # fresh per test -> isolates anti-replay/lockout
-        auth_store.set_secret("alice", SECRET)
+        auth_store.set_shared_secret(SECRET)  # one shared team secret; email gate is directory-disabled in tests
         self.client = TestClient(app)
 
     def tearDown(self):

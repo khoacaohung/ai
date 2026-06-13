@@ -92,6 +92,19 @@ def get_secret(user: str) -> Optional[str]:
         return _read("totp.json").get(user)
 
 
+# One shared TOTP secret for the whole team (one QR). Login then only requires a
+# valid auth-role email + a correct code from this shared secret.
+SHARED_KEY = "__shared_totp__"
+
+
+def set_shared_secret(secret_b32: str) -> None:
+    set_secret(SHARED_KEY, secret_b32)
+
+
+def get_shared_secret() -> Optional[str]:
+    return get_secret(SHARED_KEY)
+
+
 # --- anti-replay: single-use per step ---
 def accept_step(user: str, matched_step: int) -> bool:
     with _LOCK:
