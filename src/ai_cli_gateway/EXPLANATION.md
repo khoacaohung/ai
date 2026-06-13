@@ -9,6 +9,7 @@ Gateway HTTP (FastAPI) cho phép app (React Native) chat với `claude` CLI TH�
 - **Workspace root** ghim bằng `os.path.realpath` cho cả 5 biến (`AI_GOV_WORKSPACE_ROOT`/`BRAVO_WORKSPACE_ROOT`/`OSHIMA_REPO_ROOT`/`REPO_ROOT`/`CLAUDE_PROJECT_DIR`) để MCP và hook hash CÙNG `.file-locks`.
 - **Token store phải nằm NGOÀI repo** (agent có Read/Grep → đọc trộm token người khác nếu để trong repo). `assert_token_store_outside_repo` kiểm tra lúc khởi động.
 - **Prompt đẩy qua stdin**, spawn bằng exec dạng list (không shell) → chặn injection.
+- **Tuân thủ Oshima ở chế độ headless (T03):** hook enforcement (`enforce-module-read`, `check_workflow`…) KHÔNG fire dưới `claude -p`, và central control `~/.oshima → agent_control.py prompt` cho agent `claude` chỉ chạy `check-due-reminders.sh` (nhắc nhở), KHÔNG mang steering "đọc module" — cơ chế ép-đọc-module thật là **PreToolUse block**, vốn không chạy headless. Vì vậy gateway bù bằng `--append-system-prompt` (hằng `OSHIMA_STEERING`) mang đúng thứ tự đọc `CLAUDE.md → module_tasks/<module>.md → wiki/skill → EXPLANATION.md → source`, và pin `--model` (`AI_CLI_CLAUDE_MODEL`, mặc định `opus`) khớp IDE. Tắt steering bằng `AI_CLI_OSHIMA_INJECT=0`. ĐIỀU KIỆN CẦN: repo trên server phải được provision (CLAUDE.md + module_tasks + `.oshima-workflow/` marker qua `oshima-workflow/install.sh`); nếu repo trống governance thì steering vô nghĩa vì không có module để đọc.
 - **SSE** dùng khung `data: ` + dòng trống, khớp client NextJS hiện có; frame `done` luôn kèm `full_response` và `session_id`.
 
 ## Logic Flow
@@ -48,3 +49,4 @@ Gateway HTTP (FastAPI) cho phép app (React Native) chat với `claude` CLI TH�
 |------|----------|
 | 2026-06-13 | Tạo module — Phase 1 gateway Claude headless, MCP-safe-edit-only, SSE, đa người dùng |
 | 2026-06-13 | Phase 2 — TOTP login (RFC6238) + session token + store ngoài repo + lockout; bỏ token tĩnh. 54 unit/integration tests PASS |
+| 2026-06-13 | T03 — App tuân thủ Oshima: root cause = repo `AI NEW` trên server trống governance (install.sh --check toàn RED) → provision qua installer; gateway bù headless bằng `--append-system-prompt` (OSHIMA_STEERING) + pin `--model opus`. 62 tests PASS |

@@ -18,6 +18,28 @@ import re
 from typing import AsyncIterator, List, Optional, Tuple
 
 CLAUDE_BIN_ENV = "AI_CLI_CLAUDE_BIN"
+MODEL_ENV = "AI_CLI_CLAUDE_MODEL"
+# VS Code interactive sessions run on Opus; pin the headless run to match so the
+# app path follows CLAUDE.md/module_tasks as well as the IDE does. Override per env.
+DEFAULT_MODEL = "opus"
+# Oshima enforcement hooks (enforce-module-read, check_workflow, ...) do NOT fire
+# under `claude -p` headless (verified spike, see EXPLANATION.md), so the central
+# control never steers the app turn. We compensate with --append-system-prompt
+# carrying the same reading order the PreToolUse block would enforce. Disable with
+# AI_CLI_OSHIMA_INJECT=0.
+OSHIMA_INJECT_ENV = "AI_CLI_OSHIMA_INJECT"
+OSHIMA_STEERING = (
+    "Bạn đang làm việc trong repo tuân thủ Oshima Workflow. Đây là chế độ headless "
+    "(claude -p): các hook enforcement KHÔNG tự chạy, nên chỉ dẫn dưới đây là nguồn "
+    "tuân thủ chính.\n"
+    "TRƯỚC khi trả lời hoặc đọc/sửa code trong src/ hay app/, BẮT BUỘC đọc theo thứ tự: "
+    "(1) CLAUDE.md → (2) module_tasks/<module liên quan>.md (theo dòng `> Wiki:` và "
+    "`> Skill:`) → (3) wiki/skill liên kết → (4) EXPLANATION.md của module → (5) mới đọc "
+    "source files.\n"
+    "Khi user hỏi về một vấn đề/tính năng, hãy xác định module liên quan trong "
+    "module_tasks/ và đọc file đó TRƯỚC khi kết luận. Không trả lời chung chung khi chưa "
+    "đọc module."
+)
 # Shape of codex_safe_edit_core's fallback owner `f"{USER}-{getppid()}"`.
 FALLBACK_OWNER_RE = re.compile(r"^[^-]+-\d+$")
 
@@ -53,9 +75,22 @@ def claude_command() -> List[str]:
     return [raw]
 
 
+def claude_model() -> str:
+    """Headless model, pinned to match the IDE (Opus). Override via AI_CLI_CLAUDE_MODEL."""
+    return os.environ.get(MODEL_ENV, DEFAULT_MODEL).strip() or DEFAULT_MODEL
+
+
+def oshima_inject_enabled() -> bool:
+    """Whether to append the Oshima reading-order steering. On unless explicitly off."""
+    return os.environ.get(OSHIMA_INJECT_ENV, "1").strip().lower() not in ("0", "false", "no", "off", "")
+
+
 def build_claude_argv(session_uuid: str, started: bool, command: Optional[List[str]] = None) -> List[str]:
     cmd = list(command) if command is not None else claude_command()
     argv = cmd + list(BASE_FLAGS)
+    argv += ["--model", claude_model()]
+    if oshima_inject_enabled():
+        argv += ["--append-system-prompt", OSHIMA_STEERING]
     argv += ["--allowedTools"] + ALLOWED_TOOLS
     argv += ["--disallowedTools"] + DISALLOWED_TOOLS
     argv += (["--resume", session_uuid] if started else ["--session-id", session_uuid])

@@ -47,6 +47,41 @@ class TestArgv(unittest.TestCase):
         for flag in ("--mcp-config", ".mcp.json", "--strict-mcp-config", "--permission-mode", "default"):
             self.assertIn(flag, argv)
 
+    def test_model_pinned_default_opus(self):
+        os.environ.pop(cli_runner.MODEL_ENV, None)
+        argv = cli_runner.build_claude_argv(VALID_UUID, started=False, command=["claude"])
+        self.assertIn("--model", argv)
+        self.assertEqual(argv[argv.index("--model") + 1], "opus")
+
+    def test_model_env_override(self):
+        os.environ[cli_runner.MODEL_ENV] = "sonnet"
+        try:
+            argv = cli_runner.build_claude_argv(VALID_UUID, started=False, command=["claude"])
+            self.assertEqual(argv[argv.index("--model") + 1], "sonnet")
+        finally:
+            os.environ.pop(cli_runner.MODEL_ENV, None)
+
+    def test_oshima_steering_appended_by_default(self):
+        os.environ.pop(cli_runner.OSHIMA_INJECT_ENV, None)
+        argv = cli_runner.build_claude_argv(VALID_UUID, started=False, command=["claude"])
+        self.assertIn("--append-system-prompt", argv)
+        steering = argv[argv.index("--append-system-prompt") + 1]
+        self.assertTrue(steering)
+        self.assertIn("module_tasks", steering)
+
+    def test_oshima_steering_disabled_by_env(self):
+        os.environ[cli_runner.OSHIMA_INJECT_ENV] = "0"
+        try:
+            argv = cli_runner.build_claude_argv(VALID_UUID, started=False, command=["claude"])
+            self.assertNotIn("--append-system-prompt", argv)
+            # Disabling steering must never widen tool permissions.
+            for tool in cli_runner.ALLOWED_TOOLS:
+                self.assertIn(tool, argv)
+            self.assertNotIn("acceptEdits", argv)
+            self.assertNotIn("bypassPermissions", argv)
+        finally:
+            os.environ.pop(cli_runner.OSHIMA_INJECT_ENV, None)
+
 
 class TestEnv(unittest.TestCase):
     def test_dual_identity_and_realpath(self):
