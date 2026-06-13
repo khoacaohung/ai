@@ -8,7 +8,7 @@
 import { useCallback, useRef, useState } from 'react';
 
 import { streamChat } from '../api/aiCliClient';
-import { CliKind, DEFAULT_CLI, GATEWAY_TOKEN } from '../config/gateway';
+import { CliKind, DEFAULT_CLI } from '../config/gateway';
 
 export interface ChatMessage {
   id: string;
@@ -22,7 +22,7 @@ function nextId(role: string): string {
   return `${role}-${Date.now()}-${counter}`;
 }
 
-export function useCliChat(user: string) {
+export function useCliChat(user: string, token: string) {
   const [messages, setMessages] = useState<ChatMessage[]>([]);
   const [streaming, setStreaming] = useState<string>('');
   const [isLoading, setIsLoading] = useState<boolean>(false);
@@ -42,7 +42,7 @@ export function useCliChat(user: string) {
       let full = '';
 
       abortRef.current = streamChat(
-        { token: GATEWAY_TOKEN, user, conversationId, message: trimmed, cli },
+        { token, user, conversationId, message: trimmed, cli },
         {
           onToken: (token) => {
             full += token;
@@ -64,7 +64,7 @@ export function useCliChat(user: string) {
         },
       );
     },
-    [isLoading, cli, user, conversationId],
+    [isLoading, cli, user, token, conversationId],
   );
 
   const cancel = useCallback(() => {

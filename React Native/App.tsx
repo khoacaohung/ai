@@ -3,16 +3,33 @@ import { Pressable, StyleSheet, Text, View } from 'react-native';
 import { StatusBar } from 'expo-status-bar';
 import { WebReaderScreen } from './src/screens/WebReaderScreen';
 import { ChatScreen } from './src/screens/ChatScreen';
+import { LoginScreen } from './src/screens/LoginScreen';
+import { useAuth } from './src/hooks/useAuth';
 
 type Tab = 'web' | 'chat';
 
 export default function App() {
+  const auth = useAuth();
   const [tab, setTab] = useState<Tab>('chat');
+
+  if (!auth.token) {
+    return (
+      <View style={styles.root}>
+        <StatusBar hidden style="light" />
+        <LoginScreen auth={auth} />
+      </View>
+    );
+  }
+
   return (
     <View style={styles.root}>
       <StatusBar hidden style="light" />
       <View style={styles.body}>
-        {tab === 'web' ? <WebReaderScreen /> : <ChatScreen />}
+        {tab === 'web' ? (
+          <WebReaderScreen />
+        ) : (
+          <ChatScreen token={auth.token} user={auth.user ?? ''} onLogout={auth.logout} />
+        )}
       </View>
       <View style={styles.tabbar}>
         <Pressable style={styles.tab} onPress={() => setTab('web')}>
