@@ -1,0 +1,28 @@
+{
+  "name": "ai-new-mobile",
+  "version": "1.0.0",
+  "main": "index.ts",
+  "scripts": {
+    "start": "expo start",
+    "android": "expo run:android",
+    "ios": "expo run:ios",
+    "web": "expo start --web",
+    "prebuild:android": "expo prebuild -p android",
+    "build:apk": "powershell -ExecutionPolicy Bypass -File ./scripts/build-android-debug.ps1",
+    "build:apk:release": "powershell -ExecutionPolicy Bypass -File ./scripts/build-android-release.ps1",
+    "install:emulator": "powershell -ExecutionPolicy Bypass -File ./scripts/install-debug-apk-emulator.ps1"
+  },
+  "dependencies": {
+    "expo": "~54.0.33",
+    "expo-status-bar": "~3.0.9",
+    "expo-system-ui": "~6.0.9",
+    "react": "19.1.0",
+    "react-native": "0.81.5",
+    "react-native-webview": "^13.16.1"
+  },
+  "devDependencies": {
+    "@types/react": "~19.1.0",
+    "typescript": "~5.9.2"
+  },
+  "private": true
+}

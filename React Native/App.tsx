@@ -1,0 +1,36 @@
+import { useState } from 'react';
+import { Pressable, StyleSheet, Text, View } from 'react-native';
+import { StatusBar } from 'expo-status-bar';
+import { WebReaderScreen } from './src/screens/WebReaderScreen';
+import { ChatScreen } from './src/screens/ChatScreen';
+
+type Tab = 'web' | 'chat';
+
+export default function App() {
+  const [tab, setTab] = useState<Tab>('web');
+  return (
+    <View style={styles.root}>
+      <StatusBar hidden style="light" />
+      <View style={styles.body}>
+        {tab === 'web' ? <WebReaderScreen /> : <ChatScreen />}
+      </View>
+      <View style={styles.tabbar}>
+        <Pressable style={styles.tab} onPress={() => setTab('web')}>
+          <Text style={[styles.tabText, tab === 'web' ? styles.tabActive : null]}>🌐 Web</Text>
+        </Pressable>
+        <Pressable style={styles.tab} onPress={() => setTab('chat')}>
+          <Text style={[styles.tabText, tab === 'chat' ? styles.tabActive : null]}>🤖 AI Chat</Text>
+        </Pressable>
+      </View>
+    </View>
+  );
+}
+
+const styles = StyleSheet.create({
+  root: { flex: 1, backgroundColor: '#000000' },
+  body: { flex: 1 },
+  tabbar: { flexDirection: 'row', backgroundColor: '#101114', borderTopWidth: 1, borderTopColor: '#23252B' },
+  tab: { flex: 1, alignItems: 'center', paddingVertical: 10 },
+  tabText: { color: '#9AA0A6', fontSize: 13, fontWeight: '600' },
+  tabActive: { color: '#FFFFFF' },
+});
