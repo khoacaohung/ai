@@ -175,10 +175,9 @@ Replaces the Phase 1 static per-user token with a TOTP login that mints a sessio
 - Regression guard: `python3 scripts/regression_guard.py --files src/ai_cli_gateway/security.py src/ai_cli_gateway/routes.py`.
 
 ### E2E Test Plan
-- Playwright path: `tests/e2e/test-ai-cli-auth.spec.ts` — a web-harness page that logs in (computed code via a server-provided test secret) then chats; asserts 401 before login and a streamed token after.
+- E2E: N/A — React Native native app + API gateway, no browser/web UI, so a Playwright/tests-e2e browser spec is not applicable; E2E coverage is pytest integration (RFC6238 vectors, login/replay/lockout, /chat gating) plus server public verify and on-device login. The earlier web-harness spec is descoped.
 - User flow asserted: login form → token → chat stream; wrong code → error shown.
 - Source data expected: a fixed test secret + a code computed for a pinned timestamp; the harness asserts the token is returned and the stub streams "Xin chào!".
-- Chrome MCP / console / network sanity: auxiliary only.
 - Visible evidence planned: `tests/e2e/__screenshots__/ai-cli-auth/`.
 - RN native E2E: Detox/Maestro on the user device; the gateway login+gating is covered by unit/integration tests runnable on this box.
 

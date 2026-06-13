@@ -79,10 +79,17 @@ Enterprise field guide:
 
 ## Tasks
 
-### T01: [IN_PROGRESS] AI CLI chat screen (gateway SSE client)
-- S: IN_PROGRESS | Created: 2026-06-13T11:00+07:00 | TaskStandard: enterprise-v1 | Priority: P2 | Type: feature | Size: M | Risk: R1 | AgentMode: assisted | Owner: claude-opus | Reviewer: khoacaohung
-- BusinessImpact: medium | UserImpact: high | Environment: dev | AffectedModules: react_native, ai_cli_gateway | Dependencies: ai_cli_gateway service reachable from device
-- AcceptanceCriteria: AC1 ChatScreen gõ tin nhắn → token stream hiển thị dần qua SSE rồi chốt bong bóng assistant; AC2 selector Claude/Codex (Codex disabled Phase 1) và lỗi 4xx hiện thông báo; AC3 App.tsx có tab Web/AI Chat chuyển được
-- SecurityImpact: low | DataImpact: low | Rollback: revert commit hoặc restore .backups/2026-06-13_ai-cli-gateway-phase1/react_native/App.tsx.bak
-- E2ERequired: conditional | E2EReason: RN native dùng Detox/Maestro trên thiết bị/emulator của user; máy Windows dev không chạy E2E mobile; SSE contract đã được backend 42 unittests phủ | Plan: docs/plans/2026-06-13-ai-cli-gateway-phase1.md | Evidence: tsc --noEmit PASS on 2026-06-13 (React Native/, 0 errors); device smoke PASS on tablet R52RA096J2N 2026-06-13 — typed "Alô" -> gateway logged POST /api/v2/ai-cli/chat 200 -> assistant bubble "Xin chào!" rendered (stub via adb reverse), screenshot confirmed
-- Test: npx tsc --noEmit trong React Native/ nếu toolchain sẵn; device smoke 1 lượt chat; backend SSE contract đã PASS qua test_routes_integration
+### T01: [DONE] AI CLI chat screen + TOTP email login (gateway client)
+- S: DONE | Created: 2026-06-13T11:00+07:00 | Completed: 2026-06-13 | TaskStandard: enterprise-v1 | Priority: P2 | Type: feature | Size: M | Risk: R1 | AgentMode: assisted | Owner: claude-opus | Reviewer: khoacaohung
+- BusinessImpact: medium | UserImpact: high | Environment: dev | AffectedModules: react_native, ai_cli_gateway | Dependencies: ai_cli_gateway public at https://agentsv2.oshima.vn
+- AcceptanceCriteria: AC1 passed; AC2 passed; AC3 passed
+- SecurityImpact: low | DataImpact: low | Rollback: revert commits 520e142d/c8d75ae4/f42679b6; restore .backups/2026-06-13_ai-cli-gateway-phase1/react_native/App.tsx.bak
+- E2ERequired: no | E2EReason: RN native app, no browser/web UI → Playwright N/A; verified by tsc --noEmit + on-device install/login/chat on tablet R52RA096J2N; gateway SSE contract covered by backend pytest integration | Plan: docs/plans/2026-06-13-ai-cli-gateway-phase1.md | Evidence: see Validation/Evidence/Real example below
+- Result: Native ChatScreen streams SSE from the gateway (XHR onprogress, no extra dep); Email + 6-digit TOTP LoginScreen; Web/AI-Chat tab; session token held in memory (re-login each launch); release APK points at https://agentsv2.oshima.vn.
+- Validation: `npx tsc --noEmit` PASS (0 errors); on-device smoke on tablet R52RA096J2N (release APK installed, Email login screen + chat verified); gateway SSE contract covered by backend `pytest src/ai_cli_gateway/tests/` (58 tests PASS).
+- Evidence: tablet screenshots — chat "Xin chào!" (C:/Users/DELL/AppData/Local/Temp/tc7.png) and Email login (C:/Users/DELL/AppData/Local/Temp/login2.png); commits 520e142d, f6ada2b1, c8d75ae4, f42679b6.
+- UserVerify: user confirmed task done (scanned the shared QR, login flow) on 2026-06-13.
+- Docs: src/ai_cli_gateway/EXPLANATION.md (RN client config noted); module_tasks updated; wiki N/A (no wiki yet); skill/.agent/.claude N/A (no new skill).
+- Real example: tablet login screen shows "Email" (placeholder email@oshima.vn) + "Mã xác thực (6 số)"; after login the chat renders streamed Claude tokens.
+- Artifacts: C:/Users/DELL/Desktop/totp_SHARED_QR.png (shared QR); C:/Users/DELL/AppData/Local/Temp/login2.png (tablet login screenshot).
+- Limitations: RN E2E (Detox/Maestro) not yet automated (manual device smoke); image upload + Codex selector are future.

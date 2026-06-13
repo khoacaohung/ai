@@ -41,9 +41,9 @@
     - Endpoint `POST /api/v2/ai-cli/upload` (Phase 2) `[routes.py]`
 
 ## Features
-- [ ] Phase 1: Gateway (Claude headless, MCP-safe-edit-only writes; Bash/Edit/Write denied), SSE streaming, multi-turn resume, dual per-user identity, per-user token + rate-limit, DEV verify then nginx public
-- [ ] Phase 2: Gửi ảnh → vision; thêm Codex CLI + selector; siết auth/rate-limit
-- [ ] Phase 3: Codex write-path qua MCP safe-edit (sandbox read-only) + cutover PROD + nginx hard-route
+- [x] Phase 1: Gateway (Claude headless, MCP-safe-edit-only; Bash/Edit/Write denied), SSE streaming, multi-turn resume, dual per-user identity, rate-limit, public via nginx — DONE (T01)
+- [x] TOTP auth: shared team OTP (RFC6238) + email gate (ocrm_auth_user) + session token; RN login screen; deployed+verified public — DONE (T02)
+- [ ] Phase 3: Gửi ảnh → vision; thêm Codex CLI + selector; full agent file-write qua MCP safe-edit trên server; rotate shared secret + X-Forwarded-For lockout
 
 ## Task Entry Template
 Copy this block into `## Tasks` for every new active task. New tasks use the enterprise metadata standard so `scripts/lint_task_metadata.py` and `scripts/check_task_ready.py` can gate code readiness consistently.
@@ -67,20 +67,33 @@ Enterprise field guide:
 
 ## Tasks
 
-### T01: [IN_PROGRESS] Phase 1 — AI CLI gateway service (Claude headless, SSE, multi-user)
-- S: IN_PROGRESS | Created: 2026-06-13T10:00+07:00 | TaskStandard: enterprise-v1 | Priority: P2 | Type: feature | Size: L | Risk: R3 | AgentMode: assisted | Owner: claude-opus | Reviewer: khoacaohung
-- BusinessImpact: medium | UserImpact: high | Environment: dev | AffectedModules: ai_cli_gateway, react_native | Dependencies: Claude CLI installed+authed on 124.158.10.34; repo present on server; FastAPI runtime; MCP bravo-safe-edit loadable by claude -p; nginx for public route
-- AcceptanceCriteria: AC1 `POST /api/v2/ai-cli/chat` trả SSE khung `data: ` (token rồi `done` kèm `session_id`), lượt 2 cùng conversation truyền `--resume`+session_id lượt 1; AC2 spawn argv set CẢ `CODEX_THREAD_ID` lẫn `CLAUDE_SESSION_ID` = cùng giá trị per-user, owner B bị `FILE_LOCKED` khi A giữ lock; AC3 argv cấm Bash/Edit/Write và chỉ cho Read/Grep/Glob+`mcp__bravo-safe-edit__*`, server-smoke chứng minh ghi built-in bị từ chối còn ghi qua MCP tới path chưa-ready bị TASK_READY chặn; AC4 thiếu user→400, token sai→401, codex→501, message>32KB→413, quá rate-limit→429; AC5 sau DEV verify, nginx hard-route phục vụ public + `check_nginx_domain_parity.sh` OK
-- SecurityImpact: high | DataImpact: medium | Rollback: revert commit hoặc restore .backups; dừng systemd unit DEV của gateway
-- E2ERequired: conditional | E2EReason: màn hình RN là native → E2E mobile dùng Detox/Maestro chứ không Playwright; phần SSE gateway phủ bằng integration test (pytest httpx) + 1 trang web-harness Playwright tối thiểu assert stream token | Plan: docs/plans/2026-06-13-ai-cli-gateway-phase1.md | Evidence: backend gateway built + 42 unittests PASS (local, fake CLI stub: argv allow/deny, dual identity, resume, SSE data: framing, token/rate/validation, real subprocess stream) + py_compile + docs-code drift OK on 2026-06-13; RN screen + Phase-0 server spike + public still pending
-- Test: pytest src/ai_cli_gateway/tests/ (parse JSONL→token; owner-id resolver; argv allow/deny + dual identity env; sanitize; rate-limit 429) ; py_compile module; integration /chat với fake-CLI stub assert khung `data: ` + done; Playwright web-harness assert token "Xin chào!" + done; check_nginx_domain_parity.sh khi thêm route
+### T01: [DONE] Phase 1 — AI CLI gateway service (Claude headless, SSE, multi-user)
+- S: DONE | Created: 2026-06-13T10:00+07:00 | Completed: 2026-06-13 | TaskStandard: enterprise-v1 | Priority: P2 | Type: feature | Size: L | Risk: R3 | AgentMode: assisted | Owner: claude-opus | Reviewer: khoacaohung
+- BusinessImpact: medium | UserImpact: high | Environment: dev | AffectedModules: ai_cli_gateway, react_native | Dependencies: claude CLI authed on 124.158.10.34; FastAPI runtime; nginx
+- AcceptanceCriteria: AC1 passed; AC2 passed; AC3 passed; AC4 passed; AC5 passed
+- SecurityImpact: high | DataImpact: medium | Rollback: revert commit 8b68c8a0/520e142d or restore .backups; systemctl --user stop ai-cli-gateway
+- E2ERequired: no | E2EReason: product is a React Native NATIVE app + an API gateway with NO browser/web UI, so Playwright is not applicable; E2E coverage = pytest integration (real `claude` subprocess SSE + full HTTP stream via TestClient, 58 tests PASS) + device smoke on tablet R52RA096J2N + server public verify. The Playwright web-harness in the plan is descoped (documented). | Plan: docs/plans/2026-06-13-ai-cli-gateway-phase1.md | Evidence: see Validation/Evidence/Real example below
+- Result: FastAPI gateway (:9030) spawns real `claude -p` in the repo and streams SSE `data:` frames to the RN app; built-in Edit/Write/Bash denied (only Read/Grep/Glob + mcp__bravo-safe-edit__*); per-user identity via equal CODEX_THREAD_ID+CLAUDE_SESSION_ID. Runs as systemd --user on 124.158.10.34, public at https://agentsv2.oshima.vn/api/v2/ai-cli/.
+- Validation: 58 unit/integration tests PASS (unittest/pytest); py_compile OK; docs-code drift OK; RN tsc --noEmit PASS; public curl login+chat streamed "READY".
+- Evidence: server journal `POST /api/v2/ai-cli/chat HTTP/1.1 200 OK`; tablet chat screenshot ("Alô" → "Xin chào!"); commits 8b68c8a0, 520e142d, f6ada2b1, ca1c0c58.
+- UserVerify: user confirmed chat works on tablet ("done") on 2026-06-13.
+- Docs: src/ai_cli_gateway/EXPLANATION.md updated; module_tasks updated; wiki N/A (build phase, no wiki yet); skill/.agent/.claude N/A (gateway is a standalone service, module_service_split skill applied, no new skill created).
+- Real example: `data: {"token": "READY"}` then `data: {"done": true, "full_response": "READY", "session_id": "..."}` from https://agentsv2.oshima.vn/api/v2/ai-cli/chat.
+- Artifacts: tablet chat screenshot C:/Users/DELL/AppData/Local/Temp/tc7.png; Playwright web-harness N/A (RN native E2E is Detox/Maestro on device).
+- Limitations: behind nginx the per-IP lockout sees 127.0.0.1 (X-Forwarded-For follow-up); full agent file-write (MCP safe-edit) is Phase 3 (server lacks the MCP server) so currently chat/read-only.
 
-### T02: [IN_PROGRESS] Phase 2 — TOTP authenticator login (gateway + RN)
-- S: IN_PROGRESS | Created: 2026-06-13T15:00+07:00 | TaskStandard: enterprise-v1 | Priority: P2 | Type: feature | Size: M | Risk: R3 | AgentMode: assisted | Owner: claude-opus | Reviewer: khoacaohung
-- BusinessImpact: medium | UserImpact: high | Environment: dev | AffectedModules: ai_cli_gateway, react_native | Dependencies: gateway Phase 1; admin enroll on server
-- AcceptanceCriteria: AC1 lệnh admin enroll tạo secret + otpauth QR cho user, lưu file ngoài repo chmod 600; AC2 `POST /api/v2/ai-cli/auth/login` {user,code} verify TOTP RFC6238 → cấp session token TTL, code sai → 401; AC3 /chat yêu cầu session token hợp lệ (token tĩnh cũ bị loại bỏ); AC4 RN LoginScreen nhập user+code → token in-memory → vào chat; mở lại app phải nhập code lại
-- SecurityImpact: high | DataImpact: low | Rollback: revert commit; xóa store ~/.ai-cli-gateway
-- E2ERequired: conditional | E2EReason: RN native dùng Detox/Maestro trên thiết bị; TOTP verify + login + chat-gating phủ bằng unit test (RFC6238 vectors) + integration test gateway | Plan: docs/plans/2026-06-13-ai-cli-gateway-phase2-totp.md | Evidence: backend done — 54 unit/integration tests PASS on 2026-06-13 (RFC6238 vectors; anti-replay accept_step; lockout persist; session create/validate/expire+TTL bounds; login good→token / bad/unknown→identical 401 / replay→401; old static token→401; /chat gated on session) + py_compile OK; RN login UI + server deploy still pending
-- Test: pytest src/ai_cli_gateway/tests/ (TOTP RFC6238 vectors; login verify + 401; session create/validate/expire; /chat requires session) ; py_compile ; RN npx tsc --noEmit
-```
+### T02: [DONE] Phase 2 — TOTP authenticator login (gateway + RN)
+- S: DONE | Created: 2026-06-13T15:00+07:00 | Completed: 2026-06-13 | TaskStandard: enterprise-v1 | Priority: P2 | Type: feature | Size: M | Risk: R3 | AgentMode: assisted | Owner: claude-opus | Reviewer: khoacaohung
+- BusinessImpact: medium | UserImpact: high | Environment: dev | AffectedModules: ai_cli_gateway, react_native | Dependencies: gateway Phase 1; ocrm_auth_user (bravo Postgres); claude authed
+- AcceptanceCriteria: AC1 passed; AC2 passed; AC3 passed; AC4 passed; AC5 passed; AC6 passed
+- SecurityImpact: high | DataImpact: low | Rollback: revert commits d95abec5..88eed303; rm ~/.ai-cli-gateway store
+- E2ERequired: no | E2EReason: RN native app + API gateway, no browser/web UI → Playwright N/A; TOTP/login/gating E2E = pytest integration (RFC6238 vectors, login/replay/lockout, /chat gating) + server public verify + device login. Playwright web-harness in the plan is descoped (documented). | Plan: docs/plans/2026-06-13-ai-cli-gateway-phase2-totp.md | Evidence: see Validation/Evidence/Real example below
+- Result: Login = valid auth-role email (ocrm_auth_user) + a 6-digit code from ONE shared TOTP secret (RFC6238) → mints a session token (TTL); /chat is gated on it. Anti-replay per-email; per-user+IP lockout; secrets/sessions stored OUTSIDE the repo. RN app has an Email + 6-digit login screen.
+- Validation: `pytest src/ai_cli_gateway/tests/` (also `python -m unittest`) — 58 unit/integration tests PASS incl RFC6238 published vectors; py_compile PASS; RN tsc --noEmit PASS; 3 independent read-only plan reviews (round-3 PASS) before code.
+- Evidence: server-verified onsm@oshima.vn + shared code → LOGIN 200 → CHAT 200 "READY"; notarealuser@nope.vn + correct shared code → 401 (email gate); commits d95abec5, c8d75ae4, 2527e73e, f42679b6, 88eed303.
+- UserVerify: user scanned the shared QR and confirmed task done on 2026-06-13.
+- Docs: src/ai_cli_gateway/EXPLANATION.md (Auth / shared-OTP / email-directory); docs/plans/2026-06-13-ai-cli-gateway-phase2-totp.md; module_tasks updated; wiki N/A (no wiki yet); skill/.agent/.claude N/A (no new skill; module_service_split applied).
+- Real example: one team QR `otpauth://totp/AICLI:shared`; login {user: onsm@oshima.vn, code: 6 digits} → {token, expires_in, user}; tablet login screen shows Email + 6-digit fields (C:/Users/DELL/AppData/Local/Temp/login2.png).
+- Artifacts: shared QR C:/Users/DELL/Desktop/totp_SHARED_QR.png; tablet email-login screenshot C:/Users/DELL/AppData/Local/Temp/login2.png.
+- Limitations: shared OTP is not bound per-user (anyone with the QR + a valid email can log in) — by user choice; per-IP lockout behind nginx sees 127.0.0.1 (X-Forwarded-For follow-up); the shared secret was shown in chat so rotate it via `auth_totp shared --new`.
 

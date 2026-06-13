@@ -190,10 +190,9 @@ so enforcement is moved entirely onto the MCP safe-edit write path (built-in Edi
 - Regression guard: `python3 scripts/regression_guard.py --files src/ai_cli_gateway/cli_runner.py src/ai_cli_gateway/routes.py`.
 
 ### E2E Test Plan
-- Playwright path: `tests/e2e/test-ai-cli-gateway-stream.spec.ts` driving `tests/e2e/web-harness/ai-cli-stream.html`.
+- E2E: N/A — the product is a React Native native app plus an API gateway with no browser/web UI, so a Playwright/tests-e2e browser spec is not applicable; E2E coverage is pytest integration (real `claude` subprocess SSE + full HTTP stream via TestClient) plus on-device smoke and live server verification. The earlier web-harness spec is descoped.
 - User flow asserted: the harness POSTs to the gateway (fake-stub CLI) and renders streamed tokens; the test asserts the streamed string "Xin chào!" appears, then the done marker, validating the `data: ` framing the NextJS client expects.
 - Source data expected: fake stub emits deterministic JSONL tokens ("Xin ", "chào", "!") so the page shows "Xin chào!".
-- Chrome MCP / console / network sanity: auxiliary only; not closure evidence.
 - Visible evidence planned: `tests/e2e/__screenshots__/ai-cli-stream/`.
 - RN native E2E: Detox/Maestro on the user device/emulator (not runnable on this Windows dev box); typecheck + device smoke is the Phase 1 RN evidence.
 
