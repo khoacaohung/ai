@@ -12,7 +12,8 @@ export const GATEWAY_BASE_URL: string =
 export const GATEWAY_TOKEN: string = process.env.EXPO_PUBLIC_AI_CLI_TOKEN ?? '';
 
 /** Identity sent up with every turn; the gateway requires it to match the token. */
-export const GATEWAY_USER: string = process.env.EXPO_PUBLIC_AI_CLI_USER ?? 'mobile@local';
+/** Optional prefill for the login email; empty means the user types their email. */
+export const GATEWAY_USER: string = process.env.EXPO_PUBLIC_AI_CLI_USER ?? '';
 
 export type CliKind = 'claude' | 'codex';
 

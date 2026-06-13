@@ -34,14 +34,15 @@ export function LoginScreen({ auth }: { auth: AuthApi }): React.ReactElement {
         <Text style={styles.title}>🔐 Đăng nhập</Text>
         <Text style={styles.subtitle}>Nhập mã 6 số từ app Authenticator</Text>
 
-        <Text style={styles.label}>Người dùng</Text>
+        <Text style={styles.label}>Email</Text>
         <TextInput
           style={styles.input}
           value={user}
           onChangeText={setUser}
           autoCapitalize="none"
           autoCorrect={false}
-          placeholder="username"
+          keyboardType="email-address"
+          placeholder="email@oshima.vn"
           placeholderTextColor="#9AA0A6"
         />
 
