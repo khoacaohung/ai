@@ -29,6 +29,7 @@ Gateway HTTP (FastAPI) cho phép app (React Native) chat với `claude` CLI TH�
 | `tests/` | unit (unittest) + integration (fake CLI stub) |
 
 ## Gotchas / Edge cases
+- `cli_runner.run_claude_stream` CHỈ stream partial `content_block_delta`; KHÔNG emit message `assistant` cuối (trùng deltas → gấp đôi text). Fallback `result` chỉ khi không có delta nào.
 - `--session-id` yêu cầu UUID hợp lệ → dùng `uuid5` (bare) làm session id, cũng là owner-id.
 - In-flight guard chỉ in-process → Phase 1 chạy `workers=1`.
 - Codex CLI, gửi ảnh, public nginx: Phase 2/3. Phase-0 Server Spike (xác minh MCP nạp được + settings không nới quyền) phải PASS trên 124.158.10.34 trước khi nối claude thật + mở public.

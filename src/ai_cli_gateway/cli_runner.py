@@ -152,12 +152,33 @@ async def run_claude_stream(
             except Exception:
                 pass
     assert proc.stdout is not None
+    streamed_any = False
+    final_text: Optional[str] = None
     async for raw in proc.stdout:
-        line = raw.decode("utf-8", errors="replace")
-        sid = extract_session_id(line)
-        if sid:
+        line = raw.decode("utf-8", errors="replace").strip()
+        if not line:
+            continue
+        try:
+            obj = json.loads(line)
+        except json.JSONDecodeError:
+            continue
+        if not isinstance(obj, dict):
+            continue
+        sid = obj.get("session_id")
+        if isinstance(sid, str):
             yield ("session", sid)
-        token = parse_stream_json_line(line)
-        if token:
-            yield ("token", token)
+        kind = obj.get("type")
+        if kind == "stream_event":
+            event = obj.get("event") or {}
+            if event.get("type") == "content_block_delta":
+                delta = event.get("delta") or {}
+                if delta.get("type") == "text_delta" and isinstance(delta.get("text"), str):
+                    streamed_any = True
+                    yield ("token", delta["text"])
+        elif kind == "result" and isinstance(obj.get("result"), str):
+            # Assembled full text; used only if no partial deltas were emitted
+            # (avoids doubling the streamed deltas).
+            final_text = obj["result"]
     await proc.wait()
+    if not streamed_any and final_text:
+        yield ("token", final_text)
