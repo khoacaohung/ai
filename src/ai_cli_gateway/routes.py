@@ -11,6 +11,9 @@ from __future__ import annotations
 
 import json
 import os
+import shutil
+import uuid
+from typing import List, Optional, Tuple
 
 from fastapi import APIRouter, Request
 from fastapi.responses import JSONResponse, StreamingResponse
@@ -19,9 +22,32 @@ from . import auth_store, auth_totp, cli_runner, models, security, session_store
 
 router = APIRouter()
 
+# Per-turn image attachments land here (gitignored) so the in-repo `claude` can
+# Read them; the directory is deleted after the turn (see chat() finally).
+UPLOAD_DIR_NAME = ".ai-cli-uploads"
+
 
 def repo_root() -> str:
     return os.environ.get("OSHIMA_REPO_ROOT") or os.environ.get("REPO_ROOT") or os.getcwd()
+
+
+def _persist_images(
+    root: str, images: List[Tuple[str, bytes]]
+) -> Tuple[Optional[str], List[str]]:
+    """Write validated images to a fresh unguessable per-turn dir under the repo
+    so `claude`'s Read tool (which only reads inside the working tree) can view
+    them. Returns (turn_dir, absolute_paths); ([] when no images)."""
+    if not images:
+        return None, []
+    turn_dir = os.path.join(root, UPLOAD_DIR_NAME, uuid.uuid4().hex)
+    os.makedirs(turn_dir, exist_ok=True)
+    paths: List[str] = []
+    for index, (ext, raw) in enumerate(images):
+        path = os.path.join(turn_dir, f"{index}.{ext}")
+        with open(path, "wb") as handle:
+            handle.write(raw)
+        paths.append(os.path.realpath(path))
+    return turn_dir, paths
 
 
 def _store_path() -> str:
@@ -62,6 +88,7 @@ async def chat(request: Request):
     user = req.user
     conversation_id = req.conversation_id
     message = req.message
+    img_dir, image_paths = _persist_images(root, req.images)
 
     async def stream():
         session_uuid = session["session_uuid"]
@@ -69,7 +96,7 @@ async def chat(request: Request):
         parts = []
         try:
             async for kind, value in cli_runner.run_claude_stream(
-                message, session_uuid, started, session_uuid, root,
+                message, session_uuid, started, session_uuid, root, image_paths=image_paths,
             ):
                 if kind == "session":
                     session_uuid = value
@@ -87,6 +114,8 @@ async def chat(request: Request):
             })
         finally:
             _STORE.release_inflight(user, conversation_id)
+            if img_dir:
+                shutil.rmtree(img_dir, ignore_errors=True)
 
     return StreamingResponse(stream(), media_type="text/event-stream")
 

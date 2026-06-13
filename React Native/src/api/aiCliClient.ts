@@ -15,6 +15,8 @@ export interface ChatStreamParams {
   conversationId: string;
   message: string;
   cli: string;
+  /** Optional base64 data URLs (data:image/*;base64,...) the gateway feeds to claude. */
+  images?: string[];
   baseUrl?: string;
 }
 
@@ -86,6 +88,7 @@ export function streamChat(params: ChatStreamParams, handlers: ChatStreamHandler
       conversation_id: params.conversationId,
       message: params.message,
       cli: params.cli,
+      ...(params.images && params.images.length > 0 ? { images: params.images } : {}),
     }),
   );
 

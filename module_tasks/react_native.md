@@ -79,6 +79,14 @@ Enterprise field guide:
 
 ## Tasks
 
+### T02: [IN_PROGRESS] Mobile UX + send images (claude vision via gateway)
+- S: IN_PROGRESS | Created: 2026-06-13T15:30+07:00 | TaskStandard: enterprise-v1 | Priority: P2 | Type: feature | Size: M | Risk: R1 | AgentMode: assisted | Owner: claude | Reviewer: N/A
+- BusinessImpact: medium | UserImpact: high | Environment: dev | AffectedModules: react_native, ai_cli_gateway | Dependencies: ai_cli_gateway T05 (image intake); new Expo deps expo-image-picker/expo-image-manipulator/react-native-safe-area-context (new APK build)
+- AcceptanceCriteria: AC1 on a physical Android device the ChatScreen header is not under the status bar/notch and the composer stays visible above the keyboard; AC2 user attaches ≤4 images (library/camera), sees thumbnails in composer + sent bubble, and Claude's reply references the image content; AC3 images compressed (≤1024px, JPEG ~0.7) and sent as base64 in body field `images`; text-only turns unchanged
+- SecurityImpact: low | DataImpact: low | Rollback: revert commit or restore .backups/2026-06-13_chat-mobile-vision/
+- E2ERequired: no | E2EReason: React Native native app, no browser DOM → Playwright N/A (matches react_native T01); verified by `npx tsc --noEmit` + on-device smoke (attach image → Claude describes it) | Plan: docs/plans/2026-06-13-chat-mobile-vision.md | Evidence: pending until validation
+- Test: cd "React Native" && npx tsc --noEmit; on-device smoke with screenshot; gateway image behavior covered by ai_cli_gateway T04 pytest
+
 ### T01: [DONE] AI CLI chat screen + TOTP email login (gateway client)
 - S: DONE | Created: 2026-06-13T11:00+07:00 | Completed: 2026-06-13 | TaskStandard: enterprise-v1 | Priority: P2 | Type: feature | Size: M | Risk: R1 | AgentMode: assisted | Owner: claude-opus | Reviewer: khoacaohung
 - BusinessImpact: medium | UserImpact: high | Environment: dev | AffectedModules: react_native, ai_cli_gateway | Dependencies: ai_cli_gateway public at https://agentsv2.oshima.vn

@@ -28,6 +28,15 @@
     },
     "web": {
       "favicon": "./assets/favicon.png"
-    }
+    },
+    "plugins": [
+      [
+        "expo-image-picker",
+        {
+          "photosPermission": "Cho phép truy cập ảnh để gửi hình cho trợ lý AI.",
+          "cameraPermission": "Cho phép dùng camera để chụp ảnh gửi cho trợ lý AI."
+        }
+      ]
+    ]
   }
 }

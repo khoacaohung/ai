@@ -14,6 +14,8 @@ export interface ChatMessage {
   id: string;
   role: 'user' | 'assistant';
   content: string;
+  /** Base64 data URLs attached to a user message (rendered as thumbnails). */
+  images?: string[];
 }
 
 let counter = 0;
@@ -32,17 +34,21 @@ export function useCliChat(user: string, token: string) {
   const abortRef = useRef<(() => void) | null>(null);
 
   const send = useCallback(
-    (text: string) => {
+    (text: string, images?: string[]) => {
       const trimmed = text.trim();
-      if (!trimmed || isLoading) return;
+      const imgs = images ?? [];
+      if ((!trimmed && imgs.length === 0) || isLoading) return;
       setError(null);
-      setMessages((prev) => [...prev, { id: nextId('u'), role: 'user', content: trimmed }]);
+      setMessages((prev) => [
+        ...prev,
+        { id: nextId('u'), role: 'user', content: trimmed, images: imgs.length ? imgs : undefined },
+      ]);
       setIsLoading(true);
       setStreaming('');
       let full = '';
 
       abortRef.current = streamChat(
-        { token, user, conversationId, message: trimmed, cli },
+        { token, user, conversationId, message: trimmed, cli, images: imgs },
         {
           onToken: (token) => {
             full += token;

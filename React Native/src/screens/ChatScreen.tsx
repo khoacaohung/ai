@@ -15,6 +15,7 @@ import {
   Text,
   View,
 } from 'react-native';
+import { useSafeAreaInsets } from 'react-native-safe-area-context';
 
 import { CliSelector } from '../components/chat/CliSelector';
 import { Composer } from '../components/chat/Composer';
@@ -30,6 +31,7 @@ export interface ChatScreenProps {
 export function ChatScreen({ token, user, onLogout }: ChatScreenProps): React.ReactElement {
   const { messages, streaming, isLoading, cli, setCli, error, send } = useCliChat(user, token);
   const scrollRef = useRef<ScrollView>(null);
+  const insets = useSafeAreaInsets();
 
   useEffect(() => {
     scrollRef.current?.scrollToEnd({ animated: true });
@@ -40,7 +42,7 @@ export function ChatScreen({ token, user, onLogout }: ChatScreenProps): React.Re
       style={styles.root}
       behavior={Platform.OS === 'ios' ? 'padding' : undefined}
     >
-      <View style={styles.header}>
+      <View style={[styles.header, { paddingTop: insets.top + 12 }]}>
         <View>
           <Text style={styles.title}>AI Assistant</Text>
           <Text style={styles.subtitle}>{user}</Text>
@@ -57,7 +59,7 @@ export function ChatScreen({ token, user, onLogout }: ChatScreenProps): React.Re
           <Text style={styles.empty}>Hỏi bất cứ điều gì. Tin nhắn sẽ chạy dần khi AI trả lời.</Text>
         ) : null}
         {messages.map((m) => (
-          <MessageBubble key={m.id} role={m.role} content={m.content} />
+          <MessageBubble key={m.id} role={m.role} content={m.content} images={m.images} />
         ))}
         {streaming ? <MessageBubble role="assistant" content={streaming} /> : null}
         {isLoading && !streaming ? <MessageBubble role="assistant" content="…" /> : null}
@@ -65,7 +67,9 @@ export function ChatScreen({ token, user, onLogout }: ChatScreenProps): React.Re
 
       {error ? <Text style={styles.error}>⚠️ {error}</Text> : null}
 
-      <Composer disabled={isLoading} onSend={send} />
+      <View style={{ paddingBottom: insets.bottom }}>
+        <Composer disabled={isLoading} onSend={send} />
+      </View>
     </KeyboardAvoidingView>
   );
 }

@@ -7,10 +7,10 @@ path is unit-testable without web dependencies.
 """
 from __future__ import annotations
 
-from dataclasses import dataclass
-from typing import Any, Dict
+from dataclasses import dataclass, field
+from typing import Any, Dict, List, Tuple
 
-from .security import GatewayError, cap_message, sanitize_id
+from .security import GatewayError, cap_message, sanitize_id, validate_images
 
 SUPPORTED_CLIS = ("claude",)          # Phase 1: Claude only
 KNOWN_CLIS = ("claude", "codex")      # codex is known but not yet supported -> 501
@@ -22,6 +22,8 @@ class ChatRequest:
     conversation_id: str
     message: str
     cli: str = "claude"
+    # Decoded image attachments as (extension, raw bytes); empty for text turns.
+    images: List[Tuple[str, bytes]] = field(default_factory=list)
 
     @staticmethod
     def from_payload(payload: Dict[str, Any], token_user: str) -> "ChatRequest":
@@ -40,5 +42,9 @@ class ChatRequest:
             raise GatewayError("user does not match token", status=403)
 
         conversation_id = sanitize_id(payload.get("conversation_id"), "conversation_id")
-        message = cap_message(payload.get("message"))
-        return ChatRequest(user=user, conversation_id=conversation_id, message=message, cli=cli)
+        images = validate_images(payload.get("images"))
+        # An image-only turn may carry no text; the Read instruction is prompt enough.
+        message = cap_message(payload.get("message"), allow_empty=bool(images))
+        return ChatRequest(
+            user=user, conversation_id=conversation_id, message=message, cli=cli, images=images,
+        )
