@@ -46,7 +46,7 @@ export function Composer({ disabled, onSend }: ComposerProps): React.ReactElemen
 }
 
 const styles = StyleSheet.create({
-  bar: { flexDirection: 'row', alignItems: 'flex-end', padding: 8, borderTopWidth: 1, borderTopColor: '#ECECEC', backgroundColor: '#FFFFFF' },
+  bar: { flexDirection: 'row', alignItems: 'flex-end', padding: 8, paddingBottom: 16, borderTopWidth: 1, borderTopColor: '#ECECEC', backgroundColor: '#FFFFFF' },
   input: { flex: 1, maxHeight: 120, minHeight: 40, borderRadius: 12, backgroundColor: '#F5F6F8', paddingHorizontal: 14, paddingVertical: 8, fontSize: 15, color: '#1A1A1A' },
   send: { marginLeft: 8, width: 44, height: 44, borderRadius: 22, backgroundColor: '#5840FF', alignItems: 'center', justifyContent: 'center' },
   sendDisabled: { opacity: 0.4 },
