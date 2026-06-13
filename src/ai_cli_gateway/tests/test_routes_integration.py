@@ -20,6 +20,7 @@ sys.path.insert(0, SRC)
 os.environ["AI_CLI_AUTH_DIR"] = tempfile.mkdtemp()
 os.environ["AI_CLI_SESSION_STORE"] = os.path.join(tempfile.mkdtemp(), "sessions.json")
 os.environ["AI_CLI_RATE_MAX"] = "1000"
+os.environ["AI_CLI_DIRECTORY_DISABLED"] = "1"  # no bravo DB locally; verified on server
 # An old Phase-1 static token must now be ignored entirely.
 os.environ["AI_CLI_GATEWAY_TOKENS"] = json.dumps({"oldtok": "alice"})
 _STUB = os.path.join(os.path.dirname(os.path.abspath(__file__)), "fake_claude_stub.py")

@@ -100,8 +100,14 @@ def main(argv: List[str]) -> int:
         print("usage: python -m ai_cli_gateway.auth_totp enroll <user>")
         return 2
     user = argv[1]
-    from . import auth_store
+    import asyncio
 
+    from . import auth_store, user_directory
+
+    if not asyncio.run(user_directory.email_is_authorized(user)):
+        print(f"Refusing to enroll '{user}': not an enabled auth-role user (ocrm_auth_user). "
+              "Set AI_CLI_DIRECTORY_DISABLED=1 only for local testing without the DB.")
+        return 3
     secret = random_base32()
     auth_store.set_secret(user, secret)
     uri = build_otpauth_uri(user, secret)

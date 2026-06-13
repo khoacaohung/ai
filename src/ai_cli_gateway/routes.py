@@ -15,7 +15,7 @@ import os
 from fastapi import APIRouter, Request
 from fastapi.responses import JSONResponse, StreamingResponse
 
-from . import auth_store, auth_totp, cli_runner, models, security, session_store
+from . import auth_store, auth_totp, cli_runner, models, security, session_store, user_directory
 
 router = APIRouter()
 
@@ -111,12 +111,14 @@ async def auth_login(request: Request):
         return JSONResponse(status_code=429, content={"error": "too many attempts, try again later"})
 
     now = auth_store.now_epoch()
+    # Email must be an enabled auth-role user (ocrm_auth_user) AND enrolled AND
+    # present a valid, unused TOTP code. No early return for unknown/unauthorized
+    # so timing does not reveal which emails exist.
+    authorized = await user_directory.email_is_authorized(user) if user else False
     secret = auth_store.get_secret(user) if user else None
-    # No early return for an unknown user: verify against a throwaway secret so
-    # timing does not reveal whether the username exists.
     probe_secret = secret if secret is not None else auth_totp.random_base32()
     matched = auth_totp.verify(probe_secret, code, now)
-    ok = secret is not None and matched is not None and auth_store.accept_step(user, matched)
+    ok = authorized and secret is not None and matched is not None and auth_store.accept_step(user, matched)
     if not ok:
         auth_store.record_login_attempt(ip, user)
         return JSONResponse(status_code=401, content={"error": "invalid login"})
