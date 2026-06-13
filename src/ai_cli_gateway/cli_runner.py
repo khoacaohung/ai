@@ -1,0 +1,163 @@
+"""
+@explanation: EXPLANATION.md
+@module: ai_cli_gateway
+
+Builds the headless `claude -p` invocation and streams its stream-json output
+as text tokens. Enforcement model: built-in mutators + Bash are DENIED and only
+Read/Grep/Glob + the MCP safe-edit tools are ALLOWED, so every write flows
+through codex_safe_edit_core (which gates TASK_READY/lock/timezone/line-limit).
+Identity is keyed per user by setting both CODEX_THREAD_ID and CLAUDE_SESSION_ID
+to the same value. Prompt is fed via stdin; spawn uses an arg list (no shell).
+"""
+from __future__ import annotations
+
+import asyncio
+import json
+import os
+import re
+from typing import AsyncIterator, List, Optional, Tuple
+
+CLAUDE_BIN_ENV = "AI_CLI_CLAUDE_BIN"
+# Shape of codex_safe_edit_core's fallback owner `f"{USER}-{getppid()}"`.
+FALLBACK_OWNER_RE = re.compile(r"^[^-]+-\d+$")
+
+ALLOWED_TOOLS: List[str] = [
+    "Read", "Grep", "Glob",
+    "mcp__bravo-safe-edit__safe_write_file",
+    "mcp__bravo-safe-edit__safe_replace_text",
+    "mcp__bravo-safe-edit__acquire_file_lock",
+    "mcp__bravo-safe-edit__release_file_lock",
+    "mcp__bravo-safe-edit__get_file_lock_status",
+]
+DISALLOWED_TOOLS: List[str] = [
+    "Bash", "Edit", "Write", "MultiEdit", "NotebookEdit", "WebFetch", "WebSearch",
+]
+# Flag spellings are pinned here so the Phase-0-verified set drops in one place.
+BASE_FLAGS: List[str] = [
+    "-p", "--output-format", "stream-json", "--verbose", "--include-partial-messages",
+    "--mcp-config", ".mcp.json", "--strict-mcp-config", "--permission-mode", "default",
+]
+WORKSPACE_ENV_VARS = (
+    "AI_GOV_WORKSPACE_ROOT", "BRAVO_WORKSPACE_ROOT", "OSHIMA_REPO_ROOT",
+    "REPO_ROOT", "CLAUDE_PROJECT_DIR",
+)
+FORBIDDEN_FLAGS = ("acceptEdits", "bypassPermissions")
+
+
+def claude_command() -> List[str]:
+    """Resolve the claude executable. A JSON-array env value lets tests point at
+    a stub (e.g. ["<python>", "<stub.py>"]); otherwise it is a single binary."""
+    raw = os.environ.get(CLAUDE_BIN_ENV, "claude").strip()
+    if raw.startswith("["):
+        return [str(x) for x in json.loads(raw)]
+    return [raw]
+
+
+def build_claude_argv(session_uuid: str, started: bool, command: Optional[List[str]] = None) -> List[str]:
+    cmd = list(command) if command is not None else claude_command()
+    argv = cmd + list(BASE_FLAGS)
+    argv += ["--allowedTools"] + ALLOWED_TOOLS
+    argv += ["--disallowedTools"] + DISALLOWED_TOOLS
+    argv += (["--resume", session_uuid] if started else ["--session-id", session_uuid])
+    if any(flag in argv for flag in FORBIDDEN_FLAGS):
+        raise ValueError("argv must never grant a bypassing permission mode")
+    return argv
+
+
+def build_env(base_env: dict, owner_id: str, repo_root: str) -> dict:
+    """Set BOTH identity vars to the same per-user value and pin every workspace
+    root to the realpath repo, so the MCP and hook lock owners/dirs converge."""
+    if not owner_id or FALLBACK_OWNER_RE.match(owner_id):
+        raise ValueError("owner_id must be non-empty and not the USER-ppid fallback shape")
+    repo_real = os.path.realpath(repo_root)
+    env = dict(base_env)
+    env["CODEX_THREAD_ID"] = owner_id
+    env["CLAUDE_SESSION_ID"] = owner_id
+    for var in WORKSPACE_ENV_VARS:
+        env[var] = repo_real
+    return env
+
+
+def parse_stream_json_line(line: str) -> Optional[str]:
+    """Map one stream-json line to an output text chunk, or None. Tolerant of
+    partial-message deltas and full assistant messages. Never logs the raw line."""
+    stripped = line.strip()
+    if not stripped:
+        return None
+    try:
+        obj = json.loads(stripped)
+    except json.JSONDecodeError:
+        return None
+    if not isinstance(obj, dict):
+        return None
+    kind = obj.get("type")
+    if kind == "stream_event":
+        event = obj.get("event") or {}
+        if event.get("type") == "content_block_delta":
+            delta = event.get("delta") or {}
+            if delta.get("type") == "text_delta" and isinstance(delta.get("text"), str):
+                return delta["text"]
+        return None
+    if kind == "assistant":
+        message = obj.get("message") or {}
+        parts = message.get("content") or []
+        texts = [p.get("text", "") for p in parts if isinstance(p, dict) and p.get("type") == "text"]
+        joined = "".join(texts)
+        return joined or None
+    return None
+
+
+def extract_session_id(line: str) -> Optional[str]:
+    stripped = line.strip()
+    if not stripped:
+        return None
+    try:
+        obj = json.loads(stripped)
+    except json.JSONDecodeError:
+        return None
+    if isinstance(obj, dict) and isinstance(obj.get("session_id"), str):
+        return obj["session_id"]
+    return None
+
+
+async def run_claude_stream(
+    message: str,
+    session_uuid: str,
+    started: bool,
+    owner_id: str,
+    repo_root: str,
+    command: Optional[List[str]] = None,
+) -> AsyncIterator[Tuple[str, str]]:
+    """Yield ("session", id) and ("token", text) tuples from a headless claude run."""
+    argv = build_claude_argv(session_uuid, started, command=command)
+    env = build_env(os.environ, owner_id, repo_root)
+    repo_real = os.path.realpath(repo_root)
+    proc = await asyncio.create_subprocess_exec(
+        *argv,
+        stdin=asyncio.subprocess.PIPE,
+        stdout=asyncio.subprocess.PIPE,
+        stderr=asyncio.subprocess.PIPE,
+        cwd=repo_real,
+        env=env,
+    )
+    if proc.stdin is not None:
+        try:
+            proc.stdin.write(message.encode("utf-8"))
+            await proc.stdin.drain()
+        except (BrokenPipeError, ConnectionResetError):
+            pass
+        finally:
+            try:
+                proc.stdin.close()
+            except Exception:
+                pass
+    assert proc.stdout is not None
+    async for raw in proc.stdout:
+        line = raw.decode("utf-8", errors="replace")
+        sid = extract_session_id(line)
+        if sid:
+            yield ("session", sid)
+        token = parse_stream_json_line(line)
+        if token:
+            yield ("token", token)
+    await proc.wait()

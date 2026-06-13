@@ -1,0 +1,40 @@
+# ai_cli_gateway
+
+## Mục đích
+Gateway HTTP (FastAPI) cho phép app (React Native) chat với `claude` CLI THẬT chạy trong thư mục repo trên server, có enforcement Oshima. Phase 1: chỉ Claude, chỉ text, stream SSE, đa người dùng.
+
+## Quyết định thiết kế phi hiển nhiên
+- **Spike 2026-06-13 chứng minh: hook PreToolUse KHÔNG fire dưới `claude -p` headless** → đường ghi built-in (Edit/Write) né enforcement. Vì vậy gateway **cấm Bash/Edit/Write/MultiEdit/NotebookEdit và chỉ cho Read/Grep/Glob + `mcp__bravo-safe-edit__*`**. Mọi ghi file đi qua MCP safe-edit (`scripts/codex_safe_edit_core.py`), nơi TASK_READY + lock + timezone + line-limit tự enforce, độc lập với hook.
+- **Định danh per-user:** set CẢ `CODEX_THREAD_ID` lẫn `CLAUDE_SESSION_ID` = cùng 1 UUID per-(user, conversation). MCP core ưu tiên `CODEX_THREAD_ID`, hook `file_lock.sh` ưu tiên `CLAUDE_SESSION_ID` (thứ tự ngược nhau) → đặt bằng nhau để cả 2 đường khóa cùng owner. `build_env` raise nếu id rỗng/đúng dạng fallback `name-digits` (kẻo gộp mọi user về `USER-ppid`).
+- **Workspace root** ghim bằng `os.path.realpath` cho cả 5 biến (`AI_GOV_WORKSPACE_ROOT`/`BRAVO_WORKSPACE_ROOT`/`OSHIMA_REPO_ROOT`/`REPO_ROOT`/`CLAUDE_PROJECT_DIR`) để MCP và hook hash CÙNG `.file-locks`.
+- **Token store phải nằm NGOÀI repo** (agent có Read/Grep → đọc trộm token người khác nếu để trong repo). `assert_token_store_outside_repo` kiểm tra lúc khởi động.
+- **Prompt đẩy qua stdin**, spawn bằng exec dạng list (không shell) → chặn injection.
+- **SSE** dùng khung `data: ` + dòng trống, khớp client NextJS hiện có; frame `done` luôn kèm `full_response` và `session_id`.
+
+## Logic Flow
+1. Input: `POST /api/v2/ai-cli/chat` body `{user, conversation_id, message, cli}` + header `Authorization: Bearer <token>`.
+2. Process: resolve token→user (401); user phải khớp body.user (403); validate/sanitize (400/413/501); rate-limit (429); resolve UUID phiên per-(user,conv); 409 nếu conversation đang chạy; spawn `claude -p` (allow/deny tools, dual identity, cwd=repo realpath); parse JSONL → token.
+3. Output: stream `data: {"token":...}` … `data: {"done":true,"full_response":...,"session_id":...}`.
+
+## Files & trách nhiệm
+| File | Chức năng |
+|------|-----------|
+| `app.py` | FastAPI app, `/health`, CORS, include router, startup assert token-store |
+| `routes.py` | `POST /api/v2/ai-cli/chat` (SSE), in-flight 409 |
+| `cli_runner.py` | build argv (allow/deny + session flags) + env (dual id, realpath), spawn, parse JSONL |
+| `session_store.py` | UUID phiên per-(user,conv), resume, in-flight |
+| `models.py` | `ChatRequest` + validate (400/413/501) |
+| `security.py` | token→user, sanitize, cap, rate-limit, redact, assert token-store ngoài repo |
+| `run_dev.py` | chạy uvicorn 127.0.0.1:9030 (workers=1) |
+| `tests/` | unit (unittest) + integration (fake CLI stub) |
+
+## Gotchas / Edge cases
+- `--session-id` yêu cầu UUID hợp lệ → dùng `uuid5` (bare) làm session id, cũng là owner-id.
+- In-flight guard chỉ in-process → Phase 1 chạy `workers=1`.
+- Codex CLI, gửi ảnh, public nginx: Phase 2/3. Phase-0 Server Spike (xác minh MCP nạp được + settings không nới quyền) phải PASS trên 124.158.10.34 trước khi nối claude thật + mở public.
+- `AI_CLI_CLAUDE_BIN`: ghi đè lệnh claude (chuỗi, hoặc JSON list cho test stub). Mặc định `claude`.
+
+## Changelog
+| Ngày | Thay đổi |
+|------|----------|
+| 2026-06-13 | Tạo module — Phase 1 gateway Claude headless, MCP-safe-edit-only, SSE, đa người dùng |
