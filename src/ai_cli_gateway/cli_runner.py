@@ -28,6 +28,12 @@ DEFAULT_MODEL = "opus"
 # carrying the same reading order the PreToolUse block would enforce. Disable with
 # AI_CLI_OSHIMA_INJECT=0.
 OSHIMA_INJECT_ENV = "AI_CLI_OSHIMA_INJECT"
+# Read-only data tools (price/stock) exposed via the oshima-data-read MCP. Gated
+# by AI_CLI_DATA_TOOLS (default on): when off, the names are omitted from the
+# allow-list so the agent cannot call them even if the MCP server is loaded
+# (--strict-mcp-config only controls which servers load, not tool permission).
+DATA_TOOLS_ENV = "AI_CLI_DATA_TOOLS"
+DATA_TOOL_NAMES: List[str] = ["mcp__oshima-data-read__price_stock_lookup"]
 OSHIMA_STEERING = (
     "Bạn đang làm việc trong repo tuân thủ Oshima Workflow. Đây là chế độ headless "
     "(claude -p): các hook enforcement KHÔNG tự chạy, nên chỉ dẫn dưới đây là nguồn "
@@ -85,13 +91,21 @@ def oshima_inject_enabled() -> bool:
     return os.environ.get(OSHIMA_INJECT_ENV, "1").strip().lower() not in ("0", "false", "no", "off", "")
 
 
+def data_tools_enabled() -> bool:
+    """Whether to allow the read-only data MCP tools. On unless explicitly off."""
+    return os.environ.get(DATA_TOOLS_ENV, "1").strip().lower() not in ("0", "false", "no", "off", "")
+
+
 def build_claude_argv(session_uuid: str, started: bool, command: Optional[List[str]] = None) -> List[str]:
     cmd = list(command) if command is not None else claude_command()
     argv = cmd + list(BASE_FLAGS)
     argv += ["--model", claude_model()]
     if oshima_inject_enabled():
         argv += ["--append-system-prompt", OSHIMA_STEERING]
-    argv += ["--allowedTools"] + ALLOWED_TOOLS
+    allowed = list(ALLOWED_TOOLS)
+    if data_tools_enabled():
+        allowed += DATA_TOOL_NAMES
+    argv += ["--allowedTools"] + allowed
     argv += ["--disallowedTools"] + DISALLOWED_TOOLS
     argv += (["--resume", session_uuid] if started else ["--session-id", session_uuid])
     if any(flag in argv for flag in FORBIDDEN_FLAGS):
@@ -142,6 +156,22 @@ def parse_stream_json_line(line: str) -> Optional[str]:
     return None
 
 
+def build_prompt(message: str, image_paths: Optional[List[str]] = None) -> str:
+    """Compose the stdin prompt. With image paths, prepend a Vietnamese
+    instruction telling claude to view each file with the Read tool — headless
+    `claude -p` has no image input flag, so Read is the only vision path."""
+    paths = list(image_paths or [])
+    if not paths:
+        return message
+    listing = "\n".join(f"- {p}" for p in paths)
+    instruction = (
+        f"Người dùng đã đính kèm {len(paths)} ảnh. Dùng tool Read để xem từng ảnh "
+        f"dưới đây TRƯỚC khi trả lời (Read hiển thị nội dung ảnh):\n"
+        f"{listing}"
+    )
+    return f"{instruction}\n\n{message}" if message else instruction
+
+
 def extract_session_id(line: str) -> Optional[str]:
     stripped = line.strip()
     if not stripped:
@@ -162,11 +192,13 @@ async def run_claude_stream(
     owner_id: str,
     repo_root: str,
     command: Optional[List[str]] = None,
+    image_paths: Optional[List[str]] = None,
 ) -> AsyncIterator[Tuple[str, str]]:
     """Yield ("session", id) and ("token", text) tuples from a headless claude run."""
     argv = build_claude_argv(session_uuid, started, command=command)
     env = build_env(os.environ, owner_id, repo_root)
     repo_real = os.path.realpath(repo_root)
+    prompt = build_prompt(message, image_paths)
     proc = await asyncio.create_subprocess_exec(
         *argv,
         stdin=asyncio.subprocess.PIPE,
@@ -177,7 +209,7 @@ async def run_claude_stream(
     )
     if proc.stdin is not None:
         try:
-            proc.stdin.write(message.encode("utf-8"))
+            proc.stdin.write(prompt.encode("utf-8"))
             await proc.stdin.drain()
         except (BrokenPipeError, ConnectionResetError):
             pass

@@ -11,6 +11,7 @@ Gateway HTTP (FastAPI) cho phép app (React Native) chat với `claude` CLI TH�
 - **Prompt đẩy qua stdin**, spawn bằng exec dạng list (không shell) → chặn injection.
 - **Tuân thủ Oshima ở chế độ headless (T03):** hook enforcement (`enforce-module-read`, `check_workflow`…) KHÔNG fire dưới `claude -p`, và central control `~/.oshima → agent_control.py prompt` cho agent `claude` chỉ chạy `check-due-reminders.sh` (nhắc nhở), KHÔNG mang steering "đọc module" — cơ chế ép-đọc-module thật là **PreToolUse block**, vốn không chạy headless. Vì vậy gateway bù bằng `--append-system-prompt` (hằng `OSHIMA_STEERING`) mang đúng thứ tự đọc `CLAUDE.md → module_tasks/<module>.md → wiki/skill → EXPLANATION.md → source`, và pin `--model` (`AI_CLI_CLAUDE_MODEL`, mặc định `opus`) khớp IDE. Tắt steering bằng `AI_CLI_OSHIMA_INJECT=0`. ĐIỀU KIỆN CẦN: repo trên server phải được provision (CLAUDE.md + module_tasks + `.oshima-workflow/` marker qua `oshima-workflow/install.sh`); nếu repo trống governance thì steering vô nghĩa vì không có module để đọc.
 - **SSE** dùng khung `data: ` + dòng trống, khớp client NextJS hiện có; frame `done` luôn kèm `full_response` và `session_id`.
+- **Đọc dữ liệu read-only an toàn (T04):** agent CODE-only không trả lời được câu hỏi dữ liệu (giá/tồn) và từng fallback in nguyên psql + mật khẩu đọc được từ source. Giải pháp: MCP `data_read_mcp.py` bọc executor read-only sẵn có (`mattermost_price_stock_tools.run_price_stock_lookup` qua FastAPI nội bộ) — credentials nằm server-side, agent KHÔNG bao giờ nhận. Hai chốt: (1) `TOOLS` là allow-list read-only CỨNG (không walk registry → không lộ handler ghi); (2) credential firewall FAIL-CLOSED trên mọi output (match DSN/PGPASSWORD → trả lỗi, không stream). Tool gated bởi `AI_CLI_DATA_TOOLS` (mặc định on); `--strict-mcp-config` chỉ chọn MCP server nạp, quyền tool nằm ở `--allowedTools`. CẢNH BÁO: Read KHÔNG sandbox theo cwd → mọi secret còn trong file đọc được vẫn lộ NGOÀI MCP; vì vậy precondition là rotate + gỡ hard-code secret ra env trước khi smoke.
 
 ## Logic Flow
 1. Input: `POST /api/v2/ai-cli/chat` body `{user, conversation_id, message, cli}` + header `Authorization: Bearer <token>`.
@@ -22,7 +23,8 @@ Gateway HTTP (FastAPI) cho phép app (React Native) chat với `claude` CLI TH�
 |------|-----------|
 | `app.py` | FastAPI app, `/health`, CORS, include router, startup assert token-store |
 | `routes.py` | `POST /api/v2/ai-cli/chat` (SSE), in-flight 409 |
-| `cli_runner.py` | build argv (allow/deny + session flags) + env (dual id, realpath), spawn, parse JSONL |
+| `cli_runner.py` | build argv (allow/deny + session flags + model + steering + data-tool allow-list) + env (dual id, realpath), spawn, parse JSONL |
+| `data_read_mcp.py` | MCP stdio read-only data tools (price/stock) bọc executor server-side; static read-only TOOLS + credential firewall fail-closed |
 | `session_store.py` | UUID phiên per-(user,conv), resume, in-flight |
 | `models.py` | `ChatRequest` + validate (400/413/501) |
 | `security.py` | token→user, sanitize, cap, rate-limit, redact, assert token-store ngoài repo |
@@ -33,7 +35,8 @@ Gateway HTTP (FastAPI) cho phép app (React Native) chat với `claude` CLI TH�
 - `cli_runner.run_claude_stream` CHỈ stream partial `content_block_delta`; KHÔNG emit message `assistant` cuối (trùng deltas → gấp đôi text). Fallback `result` chỉ khi không có delta nào.
 - `--session-id` yêu cầu UUID hợp lệ → dùng `uuid5` (bare) làm session id, cũng là owner-id.
 - In-flight guard chỉ in-process → Phase 1 chạy `workers=1`.
-- Codex CLI, gửi ảnh, public nginx: Phase 2/3. Phase-0 Server Spike (xác minh MCP nạp được + settings không nới quyền) phải PASS trên 124.158.10.34 trước khi nối claude thật + mở public.
+- Codex CLI, public nginx: Phase 2/3. Phase-0 Server Spike (xác minh MCP nạp được + settings không nới quyền) phải PASS trên 124.158.10.34 trước khi nối claude thật + mở public.
+- **Gửi ảnh (T05):** headless `claude -p` KHÔNG có flag ảnh / `--input-format` ảnh → đường vision DUY NHẤT là tool `Read` (Read hiển thị PNG/JPG cho model). Client gửi `images` = mảng `data:image/*;base64` (≤4, nén ≤1024px); `security.validate_images` decode + cap (400/413, fail-closed); `routes._persist_images` ghi ra `.ai-cli-uploads/<uuid4>/<i>.<ext>` TRONG repo (Read chỉ đọc trong cwd) rồi `cli_runner.build_prompt` chèn câu "dùng Read xem: <path>" trước message. **Bắt buộc** xoá thư mục ở `finally` (kể cả client abort) — vì agent có Read/Grep, file trong repo là cửa rò; tên uuid4 + xoá-ngay thu hẹp cửa sổ. KHÔNG log nội dung/đường dẫn ảnh.
 - `AI_CLI_CLAUDE_BIN`: ghi đè lệnh claude (chuỗi, hoặc JSON list cho test stub). Mặc định `claude`.
 
 ## Auth (Phase 2 — TOTP)
@@ -50,3 +53,5 @@ Gateway HTTP (FastAPI) cho phép app (React Native) chat với `claude` CLI TH�
 | 2026-06-13 | Tạo module — Phase 1 gateway Claude headless, MCP-safe-edit-only, SSE, đa người dùng |
 | 2026-06-13 | Phase 2 — TOTP login (RFC6238) + session token + store ngoài repo + lockout; bỏ token tĩnh. 54 unit/integration tests PASS |
 | 2026-06-13 | T03 — App tuân thủ Oshima: root cause = repo `AI NEW` trên server trống governance (install.sh --check toàn RED) → provision qua installer; gateway bù headless bằng `--append-system-prompt` (OSHIMA_STEERING) + pin `--model opus`. 62 tests PASS |
+| 2026-06-13 | T05 — Gửi ảnh: `ChatRequest.images` (data URL base64) → `validate_images` (decode+cap) → file tạm `.ai-cli-uploads/<uuid4>/` trong repo → `build_prompt` chèn chỉ dẫn Read → xoá ở `finally`. Vision qua tool Read (headless không có flag ảnh). |
+| 2026-06-13 | T04 — Read-only data MCP (`data_read_mcp.py`): agent gọi tool đọc giá/tồn qua executor server-side, không psql/credentials; static read-only TOOLS + credential firewall fail-closed; gated `AI_CLI_DATA_TOOLS`. Code+unit test xong (95 tests PASS); deploy/smoke chờ precondition AC4 (rotate secret). |

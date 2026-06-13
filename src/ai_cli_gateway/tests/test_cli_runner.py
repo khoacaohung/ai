@@ -82,6 +82,28 @@ class TestArgv(unittest.TestCase):
         finally:
             os.environ.pop(cli_runner.OSHIMA_INJECT_ENV, None)
 
+    def test_data_tool_in_allowed_list_by_default(self):
+        os.environ.pop(cli_runner.DATA_TOOLS_ENV, None)
+        argv = cli_runner.build_claude_argv(VALID_UUID, started=False, command=["claude"])
+        for name in cli_runner.DATA_TOOL_NAMES:
+            self.assertIn(name, argv)
+
+    def test_data_tools_disabled_by_env(self):
+        os.environ[cli_runner.DATA_TOOLS_ENV] = "0"
+        try:
+            argv = cli_runner.build_claude_argv(VALID_UUID, started=False, command=["claude"])
+            for name in cli_runner.DATA_TOOL_NAMES:
+                self.assertNotIn(name, argv)
+            # Disabling data tools must not widen or narrow the safe-edit allow-list,
+            # and must never grant a bypass.
+            for tool in cli_runner.ALLOWED_TOOLS:
+                self.assertIn(tool, argv)
+            self.assertNotIn("acceptEdits", argv)
+            self.assertNotIn("bypassPermissions", argv)
+            self.assertIn("Bash", argv)  # still in --disallowedTools
+        finally:
+            os.environ.pop(cli_runner.DATA_TOOLS_ENV, None)
+
 
 class TestEnv(unittest.TestCase):
     def test_dual_identity_and_realpath(self):
