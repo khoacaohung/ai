@@ -13,7 +13,7 @@ import os
 from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
 
-from . import routes, security
+from . import auth_store, routes, security
 
 SERVICE_NAME = "ai-cli-gateway"
 SERVICE_VERSION = "0.1.0"
@@ -40,8 +40,9 @@ def create_app() -> FastAPI:
 
     @app.on_event("startup")
     async def _startup() -> None:
-        # Fail fast if a file token store would be readable by the agent.
-        security.assert_token_store_outside_repo(routes.repo_root())
+        # Fail fast if the auth store (secrets/sessions) would be inside the repo,
+        # where the agent's allowed Read/Grep could exfiltrate it.
+        auth_store.assert_outside_repo(routes.repo_root())
 
     @app.get("/health")
     async def health() -> dict:

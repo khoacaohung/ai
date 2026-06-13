@@ -15,7 +15,7 @@ import os
 from fastapi import APIRouter, Request
 from fastapi.responses import JSONResponse, StreamingResponse
 
-from . import cli_runner, models, security, session_store
+from . import auth_store, auth_totp, cli_runner, models, security, session_store
 
 router = APIRouter()
 
@@ -89,3 +89,37 @@ async def chat(request: Request):
             _STORE.release_inflight(user, conversation_id)
 
     return StreamingResponse(stream(), media_type="text/event-stream")
+
+
+@router.post("/api/v2/ai-cli/auth/login")
+async def auth_login(request: Request):
+    """TOTP login: {user, code} -> session token. Identical failure shape for
+    unknown-user / wrong-code / replay; 429 when locked; no early return."""
+    ip = request.client.host if request.client else "unknown"
+    try:
+        payload = await request.json()
+    except Exception:
+        payload = {}
+    if not isinstance(payload, dict):
+        payload = {}
+    raw_user = payload.get("user")
+    user = raw_user if (isinstance(raw_user, str) and security.ID_RE.match(raw_user)) else ""
+    raw_code = payload.get("code")
+    code = raw_code if isinstance(raw_code, str) else ""
+
+    if auth_store.is_locked(ip, user):
+        return JSONResponse(status_code=429, content={"error": "too many attempts, try again later"})
+
+    now = auth_store.now_epoch()
+    secret = auth_store.get_secret(user) if user else None
+    # No early return for an unknown user: verify against a throwaway secret so
+    # timing does not reveal whether the username exists.
+    probe_secret = secret if secret is not None else auth_totp.random_base32()
+    matched = auth_totp.verify(probe_secret, code, now)
+    ok = secret is not None and matched is not None and auth_store.accept_step(user, matched)
+    if not ok:
+        auth_store.record_login_attempt(ip, user)
+        return JSONResponse(status_code=401, content={"error": "invalid login"})
+
+    token, ttl = auth_store.create_session(user)
+    return JSONResponse(status_code=200, content={"token": token, "expires_in": ttl, "user": user})

@@ -34,7 +34,14 @@ Gateway HTTP (FastAPI) cho phép app (React Native) chat với `claude` CLI TH�
 - Codex CLI, gửi ảnh, public nginx: Phase 2/3. Phase-0 Server Spike (xác minh MCP nạp được + settings không nới quyền) phải PASS trên 124.158.10.34 trước khi nối claude thật + mở public.
 - `AI_CLI_CLAUDE_BIN`: ghi đè lệnh claude (chuỗi, hoặc JSON list cho test stub). Mặc định `claude`.
 
+## Auth (Phase 2 — TOTP)
+- Đăng nhập bằng **mã 6 số RFC 6238** (Google/Microsoft Authenticator). `auth_totp.verify` là hàm THUẦN (test bằng RFC vectors), trả về step khớp; anti-replay (single-use/step) do `auth_store.accept_step` (compare-and-set) làm ở route.
+- `POST /api/v2/ai-cli/auth/login {user, code}` → cấp **session token** (`secrets.token_urlsafe(32)`, TTL có floor 300s/ceiling 24h, mặc định 12h). `/chat` validate session token O(1); **token tĩnh Phase 1 đã bỏ hẳn**.
+- Chống brute-force: lockout 5 lần/5 phút theo **IP và (IP,user)**, ghi cả khi user không tồn tại; login trả **401 "invalid login" đồng dạng** cho unknown/sai/replay (không lộ user); `validate_session` check hết hạn mỗi lần gọi.
+- Secret + session lưu **NGOÀI repo** `~/.ai-cli-gateway/` (`AI_CLI_AUTH_DIR`), file chmod 600 + dir 700 (no-op trên Windows → assert realpath-ngoài-repo là chốt chính). Enroll: `python -m ai_cli_gateway.auth_totp enroll <user>` (admin, in QR otpauth).
+
 ## Changelog
 | Ngày | Thay đổi |
 |------|----------|
 | 2026-06-13 | Tạo module — Phase 1 gateway Claude headless, MCP-safe-edit-only, SSE, đa người dùng |
+| 2026-06-13 | Phase 2 — TOTP login (RFC6238) + session token + store ngoài repo + lockout; bỏ token tĩnh. 54 unit/integration tests PASS |

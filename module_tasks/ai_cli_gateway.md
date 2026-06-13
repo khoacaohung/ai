@@ -1,7 +1,7 @@
 # ai_cli_gateway
 > Wiki: chưa có (tạo wiki khi làm module)
 > Skill: module_service_split
-> Files: src/ai_cli_gateway/__init__.py, src/ai_cli_gateway/app.py, src/ai_cli_gateway/routes.py, src/ai_cli_gateway/cli_runner.py, src/ai_cli_gateway/session_store.py, src/ai_cli_gateway/models.py, src/ai_cli_gateway/security.py, src/ai_cli_gateway/run_dev.py, src/ai_cli_gateway/EXPLANATION.md, src/ai_cli_gateway/tests/__init__.py, src/ai_cli_gateway/tests/fake_claude_stub.py, src/ai_cli_gateway/tests/test_cli_runner.py, src/ai_cli_gateway/tests/test_session_store.py, src/ai_cli_gateway/tests/test_security.py, src/ai_cli_gateway/tests/test_routes_integration.py
+> Files: src/ai_cli_gateway/__init__.py, src/ai_cli_gateway/app.py, src/ai_cli_gateway/routes.py, src/ai_cli_gateway/cli_runner.py, src/ai_cli_gateway/session_store.py, src/ai_cli_gateway/models.py, src/ai_cli_gateway/security.py, src/ai_cli_gateway/run_dev.py, src/ai_cli_gateway/EXPLANATION.md, src/ai_cli_gateway/tests/__init__.py, src/ai_cli_gateway/tests/fake_claude_stub.py, src/ai_cli_gateway/tests/test_cli_runner.py, src/ai_cli_gateway/tests/test_session_store.py, src/ai_cli_gateway/tests/test_security.py, src/ai_cli_gateway/tests/test_routes_integration.py, src/ai_cli_gateway/auth_totp.py, src/ai_cli_gateway/auth_store.py, src/ai_cli_gateway/tests/test_auth_totp.py, src/ai_cli_gateway/tests/test_auth_store.py
 > Status: active
 
 > ⛔ MODULE MỚI: trước khi viết code BẮT BUỘC đọc skill `module_service_split` (.agent/skills/module_service_split/SKILL.md) để định nghĩa service boundary + thin aggregator. KHÔNG build standalone monolith. Module này là service tách riêng (port riêng), đã thêm `module_service_split` vào dòng `> Skill:`.
@@ -74,5 +74,13 @@ Enterprise field guide:
 - SecurityImpact: high | DataImpact: medium | Rollback: revert commit hoặc restore .backups; dừng systemd unit DEV của gateway
 - E2ERequired: conditional | E2EReason: màn hình RN là native → E2E mobile dùng Detox/Maestro chứ không Playwright; phần SSE gateway phủ bằng integration test (pytest httpx) + 1 trang web-harness Playwright tối thiểu assert stream token | Plan: docs/plans/2026-06-13-ai-cli-gateway-phase1.md | Evidence: backend gateway built + 42 unittests PASS (local, fake CLI stub: argv allow/deny, dual identity, resume, SSE data: framing, token/rate/validation, real subprocess stream) + py_compile + docs-code drift OK on 2026-06-13; RN screen + Phase-0 server spike + public still pending
 - Test: pytest src/ai_cli_gateway/tests/ (parse JSONL→token; owner-id resolver; argv allow/deny + dual identity env; sanitize; rate-limit 429) ; py_compile module; integration /chat với fake-CLI stub assert khung `data: ` + done; Playwright web-harness assert token "Xin chào!" + done; check_nginx_domain_parity.sh khi thêm route
+
+### T02: [IN_PROGRESS] Phase 2 — TOTP authenticator login (gateway + RN)
+- S: IN_PROGRESS | Created: 2026-06-13T15:00+07:00 | TaskStandard: enterprise-v1 | Priority: P2 | Type: feature | Size: M | Risk: R3 | AgentMode: assisted | Owner: claude-opus | Reviewer: khoacaohung
+- BusinessImpact: medium | UserImpact: high | Environment: dev | AffectedModules: ai_cli_gateway, react_native | Dependencies: gateway Phase 1; admin enroll on server
+- AcceptanceCriteria: AC1 lệnh admin enroll tạo secret + otpauth QR cho user, lưu file ngoài repo chmod 600; AC2 `POST /api/v2/ai-cli/auth/login` {user,code} verify TOTP RFC6238 → cấp session token TTL, code sai → 401; AC3 /chat yêu cầu session token hợp lệ (token tĩnh cũ bị loại bỏ); AC4 RN LoginScreen nhập user+code → token in-memory → vào chat; mở lại app phải nhập code lại
+- SecurityImpact: high | DataImpact: low | Rollback: revert commit; xóa store ~/.ai-cli-gateway
+- E2ERequired: conditional | E2EReason: RN native dùng Detox/Maestro trên thiết bị; TOTP verify + login + chat-gating phủ bằng unit test (RFC6238 vectors) + integration test gateway | Plan: docs/plans/2026-06-13-ai-cli-gateway-phase2-totp.md | Evidence: backend done — 54 unit/integration tests PASS on 2026-06-13 (RFC6238 vectors; anti-replay accept_step; lockout persist; session create/validate/expire+TTL bounds; login good→token / bad/unknown→identical 401 / replay→401; old static token→401; /chat gated on session) + py_compile OK; RN login UI + server deploy still pending
+- Test: pytest src/ai_cli_gateway/tests/ (TOTP RFC6238 vectors; login verify + 401; session create/validate/expire; /chat requires session) ; py_compile ; RN npx tsc --noEmit
 ```
 

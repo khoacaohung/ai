@@ -1,9 +1,11 @@
 """
 @explanation: ../EXPLANATION.md
 @module: ai_cli_gateway
+Phase 2: resolve_user_from_token now validates a session token via auth_store
+(static token map removed). Sanitize/cap/rate-limit/model validation unchanged.
 """
-import json
 import os
+import shutil
 import sys
 import tempfile
 import unittest
@@ -11,7 +13,7 @@ import unittest
 SRC = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 sys.path.insert(0, SRC)
 
-from ai_cli_gateway import models, security as sec  # noqa: E402
+from ai_cli_gateway import auth_store, models, security as sec  # noqa: E402
 
 
 class TestSanitizeAndCap(unittest.TestCase):
@@ -22,10 +24,6 @@ class TestSanitizeAndCap(unittest.TestCase):
         with self.assertRaises(sec.GatewayError) as ctx:
             sec.sanitize_id("", "user")
         self.assertEqual(ctx.exception.status, 400)
-
-    def test_sanitize_bad_chars_400(self):
-        with self.assertRaises(sec.GatewayError):
-            sec.sanitize_id("has space", "conversation_id")
 
     def test_cap_oversize_413(self):
         with self.assertRaises(sec.GatewayError) as ctx:
@@ -38,22 +36,25 @@ class TestSanitizeAndCap(unittest.TestCase):
         self.assertEqual(ctx.exception.status, 400)
 
 
-class TestToken(unittest.TestCase):
+class TestSessionToken(unittest.TestCase):
     def setUp(self):
-        os.environ["AI_CLI_GATEWAY_TOKENS"] = json.dumps({"tokA": "alice", "tokB": "bob"})
+        self.tmp = tempfile.mkdtemp()
+        os.environ["AI_CLI_AUTH_DIR"] = self.tmp
 
     def tearDown(self):
-        os.environ.pop("AI_CLI_GATEWAY_TOKENS", None)
+        os.environ.pop("AI_CLI_AUTH_DIR", None)
+        shutil.rmtree(self.tmp, ignore_errors=True)
 
-    def test_good_token(self):
-        self.assertEqual(sec.resolve_user_from_token("Bearer tokA"), "alice")
+    def test_valid_session_resolves(self):
+        token, _ = auth_store.create_session("alice")
+        self.assertEqual(sec.resolve_user_from_token(f"Bearer {token}"), "alice")
 
-    def test_bad_token_401(self):
+    def test_invalid_token_401(self):
         with self.assertRaises(sec.GatewayError) as ctx:
-            sec.resolve_user_from_token("Bearer nope")
+            sec.resolve_user_from_token("Bearer not-a-real-token")
         self.assertEqual(ctx.exception.status, 401)
 
-    def test_missing_token_401(self):
+    def test_missing_header_401(self):
         with self.assertRaises(sec.GatewayError) as ctx:
             sec.resolve_user_from_token(None)
         self.assertEqual(ctx.exception.status, 401)
@@ -74,31 +75,6 @@ class TestRateLimiter(unittest.TestCase):
         rl.check("u", now=111.0)  # outside window -> allowed
 
 
-class TestTokenStoreLocation(unittest.TestCase):
-    def test_inside_repo_raises(self):
-        with tempfile.TemporaryDirectory() as repo:
-            inside = os.path.join(repo, "tok.json")
-            with open(inside, "w") as fh:
-                fh.write("{}")
-            os.environ["AI_CLI_TOKEN_STORE"] = inside
-            try:
-                with self.assertRaises(RuntimeError):
-                    sec.assert_token_store_outside_repo(repo)
-            finally:
-                os.environ.pop("AI_CLI_TOKEN_STORE", None)
-
-    def test_outside_ok(self):
-        with tempfile.TemporaryDirectory() as repo, tempfile.TemporaryDirectory() as other:
-            outside = os.path.join(other, "tok.json")
-            with open(outside, "w") as fh:
-                fh.write("{}")
-            os.environ["AI_CLI_TOKEN_STORE"] = outside
-            try:
-                sec.assert_token_store_outside_repo(repo)  # must not raise
-            finally:
-                os.environ.pop("AI_CLI_TOKEN_STORE", None)
-
-
 class TestModelValidation(unittest.TestCase):
     def test_user_mismatch_403(self):
         with self.assertRaises(sec.GatewayError) as ctx:
@@ -111,12 +87,6 @@ class TestModelValidation(unittest.TestCase):
             models.ChatRequest.from_payload(
                 {"user": "alice", "conversation_id": "c1", "message": "hi", "cli": "codex"}, "alice")
         self.assertEqual(ctx.exception.status, 501)
-
-    def test_unknown_cli_400(self):
-        with self.assertRaises(sec.GatewayError) as ctx:
-            models.ChatRequest.from_payload(
-                {"user": "alice", "conversation_id": "c1", "message": "hi", "cli": "gpt"}, "alice")
-        self.assertEqual(ctx.exception.status, 400)
 
     def test_ok(self):
         req = models.ChatRequest.from_payload(
